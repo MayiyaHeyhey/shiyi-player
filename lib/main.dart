@@ -1,5 +1,22 @@
 // ============================================================================
 //  十一 · 接着奏乐 —— 手机版
+//  N11 节点：视觉重构「唱片内页」（Liner Notes）
+//
+//  把界面当成一张印出来的唱片说明书：字是主角，装饰归零。
+//  设计依据（唯一真源）：`视觉预览/.impeccable.md`（Design Context）
+//                    ＋ `视觉预览/N11-走查报告.md`（走查结论）
+//
+//  🔴 N11 的四条硬纪律（改这一版时不要破）：
+//   1) 字号只有 5 级：13 / 17 / 23 / 30 / 40（`TS` 常量类）。禁止新增尺寸。
+//   2) **零描边、零阴影**。层次只靠表面明度：#131110 → #1B1917 → #232120。
+//      PopTheme 里 shadow / strokeStrong / 三个「潮玩浓度」开关字段**仍然存在
+//      但已不读**——留着只为不改构造签名（迁移安全），新代码不要再用。
+//   3) accent（赭石 #D4693C）只给「正在发生的事」：正在播放的行、播放键、
+//      授予权限按钮。别处一律不用。
+//   4) 圆角只有 4（封面/色块）/ 8（输入框、按钮）/ 999（圆钮）。
+//
+//  下面这段是历史坑位记录，仍然有效，改动时不要回退：
+//  ------------------------------------------------------------------------
 //  N7 节点：搜索（零依赖）
 //
 //  搜索**只是「视图过滤」** —— 不改 _songs、不重建播放队列：
@@ -55,7 +72,7 @@
 // ============================================================================
 import 'dart:async';
 import 'dart:convert';
-import 'dart:ui' show ImageFilter; // N10：播放页的模糊背景要用
+import 'dart:ui' show FontFeature, ImageFilter; // N10 模糊背景 / N11 数字等宽
 
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
@@ -64,20 +81,20 @@ import 'package:on_audio_query/on_audio_query.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // 版本号（和 pubspec 的 version 保持一致，方便截图验收时确认装的是哪一版）
-String kBuild = 'v0.10.1 · N10.1';
+String kBuild = 'v0.11.0 · N11';
 
-// ===== 主题系统（N9 双主题：十一拍板「两个都要，分两期」）=====
-// 两套皮肤共用同一个形状骨架，差异集中在「潮玩浓度」这一个旋钮上：
-//   pop70 玩具总动员（一期，N8 已交付）：全员奶油勾边 + 处处硬投影 + 贴纸星星
-//   pop30 精密潮玩（二期，本节点新增）：勾边/投影只给重点，橙的预算砍半
+// ===== 主题系统 =====
+// N11「唱片内页」：把界面当成一张印出来的唱片说明书 —— 字是主角，装饰归零。
+// 依据全在 `视觉预览/.impeccable.md`（Design Context，唯一真源）+ 走查报告。
 //
-// 🔴 为什么不再是 Color 全局常量：编译期定死的颜色**运行时切不了主题**。
-//    现在颜色住在 PopTheme 里，经 PopThemeScope（InheritedWidget）下发，
-//    widget 里一律 `pt.xxx` 取用；MaterialApp 的 ThemeData 只负责把
-//    accent/panel/text 同步给 Material 组件（FilledButton/Slider 等）。
+// 🔴 N8/N9 那套「潮玩浓度」开关（奶油勾边 / 硬投影 / 贴纸星星）在本节点**全体退场**：
+//    字段留着只为免改构造签名（迁移安全），代码里**不再读取**。
+//    新增界面元素时也不要再用它们 —— 零描边、零阴影是 N11 的硬纪律。
 //
-// 三条硬纪律不变：层次靠明度差不靠阴影 / 中性色带色度偏色 / 硬投影用实色禁 alpha。
-// 对比度（对 ink #14100C）：正文约 14:1 / 次要约 6.8:1 / 弱化约 4.6:1 / 琥珀约 5.9:1。
+// 三条硬纪律：层次靠表面明度（#131110 → #1B1917 → #232120）/ 中性色带暖偏 /
+//             accent 只占 10%，只给「正在发生的事」。
+// 对比度（对 ink #131110）：正文 #EDE6DA ≈15:1 / 次要 #A69C8E ≈7.0:1 /
+//            弱化 #7C7367 ≈3.9:1（只用于非必要信息）/ 赭石 #D4693C ≈5.4:1（可作文字）。
 // ⚠️ 均为公式估算，不是实测 —— 真机上若弱化色（时长/序号）看着发虚，再往上提一档。
 class PopTheme {
   const PopTheme(this.id, this.ink, this.inset, this.panel, this.raised,
@@ -94,32 +111,41 @@ class PopTheme {
   final bool shadowOnPressables; // 可按压元素是否都带硬投影
   final bool stickerStars; // 点亮的星是否贴纸式歪斜
 
-  String get label => id == 'pop70' ? '暖胶·黑胶夜' : '暖胶·浅暖纸（待做）';
+  String get label => id == 'pop70' ? '唱片内页' : '唱片内页（备用皮肤）';
 
-  // N10：暖胶 / 复古唱片 —— 目前只做这一套深色（黑胶夜）。
+  // N11：极深暖墨 + 米白 + 一处赭石。
   //
-  // 为什么 pop30 也填成同一套值：主题 id 是持久化在手机里的，老值可能是 'pop30'。
-  // 若只改 pop70，存了 'pop30' 的手机会打开旧的蓝黑皮肤 —— 那是迁移事故。
-  // 两个实例同值 ⇒ 无论持久化值是哪个，打开都是暖胶，零迁移成本。
-  // 第二套（浅暖纸，对应参考图 2）留到 N11：届时只改 pop30 的值 + 把切换入口加回来。
+  // 为什么 pop30 也填同一套值：主题 id 是持久化在手机里的，老值可能是 'pop30'。
+  // 若只改 pop70，存了 'pop30' 的手机会打开旧皮肤 —— 那是迁移事故。
+  // 两个实例同值 ⇒ 无论持久化值是哪个，打开都是新皮肤，零迁移成本。
   static const PopTheme pop70 = PopTheme(
     'pop70',
-    Color(0xFF14100C), Color(0xFF0E0B08), Color(0xFF1E1811),
-    Color(0xFF262019), Color(0xFF070503), Color(0xFF3A3026),
-    Color(0xFFE8DCC8), Color(0xFFF2E8D9), Color(0xFFA89880),
-    Color(0xFF8B7C68), Color(0xFFDE8636), Color(0xFFB45F1E),
-    Color(0xFFF0BE86), Color(0xFF8C9C7A), Color(0xFF4A4034),
+    Color(0xFF131110), // ink   页底
+    Color(0xFF0D0C0B), // inset 凹陷（进度轨）
+    Color(0xFF1B1917), // panel s1 面板 / 播放条 / 正在播放行
+    Color(0xFF232120), // raised s2 抬升
+    Color(0xFF000000), // shadow      —— N11 起不读（零阴影）
+    Color(0xFF2E2A26), // line   分隔
+    Color(0xFF2E2A26), // strokeStrong—— N11 起不读（零描边）
+    Color(0xFFEDE6DA), // text   主文字
+    Color(0xFFA69C8E), // muted  次文字
+    Color(0xFF7C7367), // textLow 弱文字（仅非必要信息）
+    Color(0xFFD4693C), // accent 赭石
+    Color(0xFFB4552C), // accentDeep 按下态
+    Color(0xFFE9A277), // accentSoft 正在播放的曲名
+    Color(0xFFD4693C), // blue  —— 旧「聚焦蓝」退场，指向 accent
+    Color(0xFF4A4238), // starOff 未点亮的星
     false, false, false,
   );
 
-  // 同 pop70（见上：预留给 N11 的浅暖纸，先填同值保证迁移安全）
+  // 同 pop70（见上：预留第二套皮肤，先填同值保证迁移安全）
   static const PopTheme pop30 = PopTheme(
     'pop30',
-    Color(0xFF14100C), Color(0xFF0E0B08), Color(0xFF1E1811),
-    Color(0xFF262019), Color(0xFF070503), Color(0xFF3A3026),
-    Color(0xFFE8DCC8), Color(0xFFF2E8D9), Color(0xFFA89880),
-    Color(0xFF8B7C68), Color(0xFFDE8636), Color(0xFFB45F1E),
-    Color(0xFFF0BE86), Color(0xFF8C9C7A), Color(0xFF4A4034),
+    Color(0xFF131110), Color(0xFF0D0C0B), Color(0xFF1B1917),
+    Color(0xFF232120), Color(0xFF000000), Color(0xFF2E2A26),
+    Color(0xFF2E2A26), Color(0xFFEDE6DA), Color(0xFFA69C8E),
+    Color(0xFF7C7367), Color(0xFFD4693C), Color(0xFFB4552C),
+    Color(0xFFE9A277), Color(0xFFD4693C), Color(0xFF4A4238),
     false, false, false,
   );
 
@@ -162,7 +188,34 @@ ThemeData buildAppTheme(PopTheme t) => ThemeData(
       ),
     );
 
-const String kNumFont = 'SpaceGrotesk'; // 数字/时长展示体（静态 700 实例化）
+// N11：SpaceGrotesk 的 `kNumFont` 常量已删 —— 那个字体只有 700 粗，
+// 用在时长上会比 w600 的曲名还重（N10 自己已经踩过一次）。数字改用系统字 +
+// tabular 等宽（FontFeature.tabularFigures），对齐不跳且不抢戏。
+// 字体文件仍留在 assets 里（pubspec 未动，零构建风险）；下一轮若确认不用可一并摘掉。
+
+/// N11：字号系统 —— **只有 5 级，比例 ≈1.33**。
+///
+/// 为什么做成常量类而不是散写数字：N10 前后一共用了 11 / 11.5 / 12 / 12.5 /
+/// 13 / 13.5 / 14 / 14.5 / 15.5 / 21 / 22 / 28 十几个挤在一起的尺寸，
+/// `impeccable` 把这种状态定性为 **muddy hierarchy（泥浆式层级）**。
+/// 写进常量，让「加一个新字号」变成一个需要改这里才能做到的动作 ——
+/// 规则靠代码执行，不靠记性。
+class TS {
+  const TS._();
+  static const double xs = 13; // 歌手 / 时长 / 元信息 / 状态页正文
+  static const double base = 17; // 列表曲名（主角）/ 搜索框
+  static const double md = 23; // 区块标题 / 状态页标题
+  static const double lg = 30; // 页面标题
+  static const double xl = 40; // 播放页大曲名
+}
+
+/// N11 的开关：播放页右侧那半个黑胶唱片。
+///
+/// 默认 **false（不显示）**。依据 `视觉预览/.impeccable.md` 的参考图校正：
+/// 品类里 9/15 张用唱机，但全是写实 3D 资产；我用 CustomPaint 画同心圆同台
+/// = 自曝其短，且母题已被占，更关键的是它**不解决「75% 的歌没封面」**这个核心问题。
+/// 改成一行常量而不是直接删代码：十一若在真机上看完仍想要，改 true 即可回滚。
+const bool kShowVinyl = false;
 
 // ---- 安全取值工具 ----
 // 插件字段的可空性在不同版本间会变（String / String? / bool?），
@@ -183,6 +236,39 @@ String _mmss(dynamic raw) {
   final int m = total ~/ 60;
   final int s = total % 60;
   return '$m:${s.toString().padLeft(2, '0')}';
+}
+
+/// 自己写 hash，不用 `String.hashCode` —— 保证跨版本、跨运行都稳定：
+/// 同一首歌在任何手机上永远拿到同一个颜色、同一个编号，不会今天棕明天绿。
+int _hash(String s) {
+  int h = 0;
+  for (int i = 0; i < s.length; i++) {
+    h = (h * 31 + s.codeUnitAt(i)) & 0x7fffffff;
+  }
+  return h;
+}
+
+/// 没有内嵌封面时的生成色：色相锁 18°–62°（暖色域）、彩度 22–30%、明度 26–32%。
+///
+/// 为什么不用「6 个挑过的固定色」：110 首里 75% 没封面，固定 6 色必然大面积重复，
+/// 列表会变成一片同色块。锁死色域的生成色既能互相区分，又不会跳出整体调性
+/// （impeccable："As you move toward white or black, reduce chroma"）。
+Color _coverColor(_Song m) {
+  final int h = _hash(m.fileName.isEmpty ? m.title : m.fileName);
+  final double hue = 18 + (h % 45).toDouble(); // 18–62
+  final double sat = 0.22 + ((h >> 5) % 9) / 100.0; // 22–30%
+  final double lit = 0.26 + ((h >> 9) % 7) / 100.0; // 26–32%
+  return HSLColor.fromAHSL(1, hue, sat, lit).toColor();
+}
+
+/// 首字：中文/日文取 1 个字，拉丁字母取 2 个（"Te" 比 "T" 好认）。
+/// ⚠️ 不用 `substring(0,1)` —— 遇到 emoji 或组合字符会切出半个字符（渲染成方框）。
+String _firstChar(String t) {
+  final String s = t.trim();
+  if (s.isEmpty) return '?';
+  final bool latin = RegExp(r'^[A-Za-z]').hasMatch(s);
+  final List<int> runes = s.runes.toList();
+  return String.fromCharCodes(runes.take(latin ? 2 : 1));
 }
 
 /// 界面只吃这个类 —— 插件对象一律在加载阶段就被拆成纯字符串，
@@ -207,6 +293,47 @@ class _Song {
   // ⚠️ 绝不拿它当持久化键：id 由系统分配，重新扫描后可能变，
   //    用它存评分会漂移 —— 评分键永远是上面的 fileName。
   final int id;
+}
+
+/// 播放模式三档（十一 2026-12-03 追加：「随机 / 顺序 / 单曲循环」）。
+///
+/// just_audio 没有「模式」这个概念，只有两个开关 —— shuffle 和 loop。
+/// 三档就是这两个开关的三个组合：
+///   顺序 = shuffle off + loop all   （整库循环，N5 拍板的「循环整库」）
+///   随机 = shuffle on  + loop all
+///   单曲 = shuffle off + loop one
+/// 为什么不给「随机 + 单曲」：单曲循环时随机没有意义（永远播同一首），
+/// 放出来只会让人以为坏了。
+enum _PlayMode { sequence, shuffle, single }
+
+extension _PlayModeX on _PlayMode {
+  String get label {
+    switch (this) {
+      case _PlayMode.shuffle:
+        return '随机播放';
+      case _PlayMode.single:
+        return '单曲循环';
+      default:
+        return '顺序播放';
+    }
+  }
+
+  IconData get icon {
+    switch (this) {
+      case _PlayMode.shuffle:
+        return Icons.shuffle;
+      case _PlayMode.single:
+        return Icons.repeat_one;
+      default:
+        return Icons.repeat;
+    }
+  }
+
+  bool get shuffleOn => this == _PlayMode.shuffle;
+
+  LoopMode get loop => this == _PlayMode.single ? LoopMode.one : LoopMode.all;
+
+  _PlayMode get next => _PlayMode.values[(index + 1) % _PlayMode.values.length];
 }
 
 Future<void> main() async {
@@ -357,11 +484,24 @@ class _LibraryPageState extends State<LibraryPage> {
   String _err = '';
 
   int _index = -1; // 正在播第几首，-1 = 没在播
-  double? _dragMs;
+  double? _dragMs; // 拖动进度条时的临时值（避免被 positionStream 拉回）
 
   /// 当前皮肤。State 级 getter —— 本类所有方法直接 `pt.xxx` 取用。
-  PopTheme get pt => PopThemeScope.of(context); // 拖动进度条时的临时值（避免被 positionStream 拉回）
-  bool _playPressed = false; // N8 方案二：主播放键「按下下沉」的状态
+  PopTheme get pt => PopThemeScope.of(context);
+
+  bool _playPressed = false; // N11：主播放键「按下换色」的状态（不再位移/投影）
+
+  /// N11 追加：当前播放模式（顺序 / 随机 / 单曲循环），持久化在本地。
+  ///
+  /// 🔴 为什么是 `ValueNotifier` 而不是普通字段 + setState：
+  ///    播放页是 `Navigator.push` 出去的**另一个路由**，活在 Overlay 里 ——
+  ///    曲库页 setState 不会重建它（N10.1 白画面就是栽在同一个作用域认知上）。
+  ///    用 Notifier 让播放页自己订阅，模式一变按钮立刻跟着变。
+  /// 为什么不去订阅 player 的 shuffle/loop 两个流：这两个开关只有本 App 会改
+  ///    （通知栏没有这组控件），订阅它们换不来任何正确性，只会多两层嵌套。
+  final ValueNotifier<_PlayMode> _mode =
+      ValueNotifier<_PlayMode>(_PlayMode.sequence);
+  static const String _kPlayModeKey = 'shiyi_player_playmode_v1';
 
   @override
   void initState() {
@@ -389,6 +529,7 @@ class _LibraryPageState extends State<LibraryPage> {
     _searchCtl.dispose(); // N7
     _searchFocus.dispose(); // N7
     _sleepTimer?.cancel(); // N10：睡眠定时
+    _mode.dispose(); // N11：播放模式通知器
     _player.dispose();
     super.dispose();
   }
@@ -415,7 +556,51 @@ class _LibraryPageState extends State<LibraryPage> {
     await _loadStars();
     // N10：隐藏名单也要**先于** _load() 读出来，否则扫描时过滤不到
     await _loadHidden();
+    // N11 追加：播放模式也要在第一次点歌之前读出来，否则第一首会按顺序播
+    await _loadPlayMode();
     await _load();
+  }
+
+  /// N11 追加：读上次的播放模式（读不到就用「顺序」）。
+  Future<void> _loadPlayMode() async {
+    try {
+      final String? v =
+          await SharedPreferencesAsync().getString(_kPlayModeKey);
+      if (v == null) return;
+      for (final _PlayMode m in _PlayMode.values) {
+        if (m.name == v) {
+          _mode.value = m;
+          break;
+        }
+      }
+    } catch (e) {
+      // 读不到不致命：默认顺序播放
+    }
+  }
+
+  /// N11 追加：把当前模式落到播放器上。
+  ///
+  /// 🔴 **每次重建队列之后都必须再调一次** —— `setAudioSources` 会把
+  /// shuffle/loop 状态重置回默认（顺序），不重设的话「单曲循环」会在
+  /// 排序/隐藏/重新扫描之后悄悄失效，且界面上还显示「单曲循环」。
+  Future<void> _applyPlayMode() async {
+    try {
+      await _player.setShuffleModeEnabled(_mode.value.shuffleOn);
+      await _player.setLoopMode(_mode.value.loop);
+    } catch (e) {
+      // 切换失败不致命：最坏是按顺序播
+    }
+  }
+
+  /// N11 追加：点一下换下一档（顺序 → 随机 → 单曲 → 顺序）。
+  Future<void> _cyclePlayMode() async {
+    _mode.value = _mode.value.next;
+    await _applyPlayMode();
+    try {
+      await SharedPreferencesAsync().setString(_kPlayModeKey, _mode.value.name);
+    } catch (e) {
+      // 存不下不致命：下次打开回到顺序
+    }
   }
 
   Future<void> _ask() async {
@@ -689,12 +874,12 @@ class _LibraryPageState extends State<LibraryPage> {
               ListTile(
                 leading: Icon(Icons.visibility_off_outlined, color: pt.muted),
                 title: Text('不再显示这首歌',
-                    style: TextStyle(fontSize: 15, color: pt.text)),
+                    style: TextStyle(fontSize: TS.base, color: pt.text)),
                 subtitle: Text(
                   s.title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12, color: pt.textLow),
+                  style: TextStyle(fontSize: TS.xs, color: pt.textLow),
                 ),
                 onTap: () {
                   Navigator.pop(c);
@@ -765,7 +950,8 @@ class _LibraryPageState extends State<LibraryPage> {
       final List<AudioSource> built = _buildSources();
       await _player.setAudioSources(built,
           initialIndex: ni, initialPosition: pos);
-      await _player.setLoopMode(LoopMode.all);
+      // N11：重建队列后必须重设模式 —— setAudioSources 会把 shuffle/loop 打回默认
+      await _applyPlayMode();
     } catch (e) {
       _sources = null;
     }
@@ -795,7 +981,7 @@ class _LibraryPageState extends State<LibraryPage> {
                 padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
                 child: Text(
                   '已隐藏 ${names.length} 首 · 点一下恢复',
-                  style: TextStyle(fontSize: 13, color: pt.muted),
+                  style: TextStyle(fontSize: TS.xs, color: pt.muted),
                 ),
               ),
               ListView.builder(
@@ -806,7 +992,7 @@ class _LibraryPageState extends State<LibraryPage> {
                     title: Text(names[i],
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(fontSize: 14, color: pt.text)),
+                        style: TextStyle(fontSize: TS.base, color: pt.text)),
                     trailing: Icon(Icons.undo, size: 18, color: pt.accent),
                     onTap: () {
                       Navigator.pop(c);
@@ -936,7 +1122,8 @@ class _LibraryPageState extends State<LibraryPage> {
       final List<AudioSource> built = _buildSources();
       await _player.setAudioSources(built,
           initialIndex: ni, initialPosition: pos);
-      await _player.setLoopMode(LoopMode.all);
+      // N11：重建队列后必须重设模式 —— setAudioSources 会把 shuffle/loop 打回默认
+      await _applyPlayMode();
       _sources = built;
       if (wasPlaying) {
         try {
@@ -996,7 +1183,8 @@ class _LibraryPageState extends State<LibraryPage> {
         final List<AudioSource> built = _buildSources();
         await _player.setAudioSources(built, initialIndex: i);
         // 循环整库：最后一首放完自动回第一首，不断播
-        await _player.setLoopMode(LoopMode.all);
+        // N11：这里原本硬写 LoopMode.all，会让「单曲循环」在首次点歌后失效
+        await _applyPlayMode();
         _sources = built;
       } else {
         // 队列已在，直接切轨道 —— 不重建队列（115 首重建一次太浪费）
@@ -1035,78 +1223,65 @@ class _LibraryPageState extends State<LibraryPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       body: SafeArea(
+        // N11：左右内边距从「整体 Padding」下放到各子元素 ——
+        // 这样底部播放条可以**通栏**（贴到屏幕两边），像唱片封套的一条腰封。
+        // 通栏是这一版的关键：留 20px 边距的圆角卡是 N8/N9 的玩具语言。
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(18, 20, 18, 0),
+          padding: const EdgeInsets.only(top: 22),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      '接着奏乐',
-                      style: TextStyle(
-                        // N10：26→28、字距 1.0→2.0 ——
-                        // 中文大标题松开字距才有「唱片内页」的排版味
-                        fontSize: 28,
-                        fontWeight: FontWeight.w800,
-                        color: pt.text,
-                        letterSpacing: 2.0,
-                        height: 1.1,
+              // 标题：30px / 字距 1.2 —— 中文大标题松开字距才有「唱片内页」的排版味
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        '接着奏乐',
+                        style: TextStyle(
+                          fontSize: TS.lg,
+                          fontWeight: FontWeight.w800,
+                          color: pt.text,
+                          letterSpacing: 1.2,
+                          height: 1.1,
+                        ),
                       ),
                     ),
-                  ),
-                  // N10：主题切换入口**已撤** —— 目前只有一套暖胶，
-                  //     点了没变化反而像个 bug。切换机制（onToggleTheme / themeName）
-                  //     完整保留在代码里，N11 加浅暖纸时把这个按钮加回来即可。
-                  TextButton(
-                    style: TextButton.styleFrom(
-                      foregroundColor: pt.muted,
-                      textStyle: TextStyle(fontSize: 12.5),
+                    // N11：重新扫描从「文字按钮」降为「图标」——
+                    // 它重要但不常用（N10 拍板必须留在列表页），占一个 40px 触控方块，
+                    // 省下的横向空间全给计数与排序。文字按钮三个并列会互相抢注意力。
+                    IconButton(
+                      onPressed: _load,
+                      icon: Icon(Icons.refresh, size: 18, color: pt.textLow),
+                      tooltip: '重新扫描',
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints.tightFor(width: 40, height: 40),
                     ),
-                    onPressed: () {
-                      _load();
-                    },
-                    child: const Text('重新扫描'),
-                  ),
-                ],
+                  ],
+                ),
               ),
-              Row(
-                children: <Widget>[
-                  Expanded(
-                    child: Text(
-                      _subtitle(),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        color: pt.accentSoft,
-                        letterSpacing: 1.2,
+              // 计数行：按**使用频率**分级 —— 排序（常用）→ muted；已隐藏（少用）→ low。
+              // 走查修正②：三个文字按钮原本一样重，每次做选择它们互相竞争。
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: Row(
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        _subtitle(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: TS.xs,
+                          color: pt.muted,
+                          letterSpacing: 0.4,
+                        ),
                       ),
                     ),
-                  ),
-                  // N6：排序切换。直接写当前模式，不用图标让人猜
-                  TextButton(
-                    style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 8),
-                      minimumSize: const Size(0, 30),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      foregroundColor: pt.blue,
-                    ),
-                    onPressed: _stage == 'ready'
-                        ? () {
-                            _setSort(_sortMode == 'stars' ? 'title' : 'stars');
-                          }
-                        : null,
-                    child: Text(
-                      _sortMode == 'stars' ? '排序：按星级' : '排序：按标题',
-                      style: TextStyle(fontSize: 12, letterSpacing: 0.5),
-                    ),
-                  ),
-                  // N10：恢复入口**必须放在标题栏**，不能放列表底部 ——
-                  // 万一所有歌都被隐藏，列表空了、底部入口跟着消失 ⇒ 用户再也恢复不回来。
-                  if (_hidden.isNotEmpty)
+                    // N6：排序切换。直接写当前模式，不用图标让人猜
                     TextButton(
                       style: TextButton.styleFrom(
                         padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -1114,22 +1289,51 @@ class _LibraryPageState extends State<LibraryPage> {
                         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                         foregroundColor: pt.muted,
                       ),
-                      onPressed: _showHiddenSheet,
+                      onPressed: _stage == 'ready'
+                          ? () {
+                              _setSort(_sortMode == 'stars' ? 'title' : 'stars');
+                            }
+                          : null,
                       child: Text(
-                        '已隐藏 ${_hidden.length}',
-                        style: TextStyle(fontSize: 12, letterSpacing: 0.5),
+                        _sortMode == 'stars' ? '排序：按星级' : '排序：按标题',
+                        style: const TextStyle(
+                            fontSize: TS.xs, letterSpacing: 0.3),
                       ),
                     ),
-                ],
+                    // N10：恢复入口**必须放在标题栏**，不能放列表底部 ——
+                    // 万一所有歌都被隐藏，列表空了、底部入口跟着消失 ⇒ 用户再也恢复不回来。
+                    if (_hidden.isNotEmpty)
+                      TextButton(
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: const Size(0, 30),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          foregroundColor: pt.textLow,
+                        ),
+                        onPressed: _showHiddenSheet,
+                        child: Text(
+                          '已隐藏 ${_hidden.length}',
+                          style: const TextStyle(
+                              fontSize: TS.xs, letterSpacing: 0.3),
+                        ),
+                      ),
+                  ],
+                ),
               ),
               // N7：搜索框。**常驻单行**（比「点图标再展开」少一次点击）。
               // 只在曲库就绪后出现 —— 没歌可搜时摆个搜索框是噪音。
-              if (_stage == 'ready') ...<Widget>[
-                const SizedBox(height: 8),
-                _searchField(),
-              ],
-              const SizedBox(height: 10),
-              Expanded(child: _body()),
+              if (_stage == 'ready')
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 14, 20, 0),
+                  child: _searchField(),
+                ),
+              const SizedBox(height: 14),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 20),
+                  child: _body(),
+                ),
+              ),
               if (_index >= 0 && _index < _songs.length) _playerBar(),
             ],
           ),
@@ -1145,59 +1349,221 @@ class _LibraryPageState extends State<LibraryPage> {
       //     在界面上长得一模一样，用户无法区分。
       final String hit =
           _searchText.trim().isEmpty ? '' : ' · 找到 ${_visList().length} 首';
-      return '共 ${_songs.length} 首$hit';
+      // N11：已评数从底部诊断串**升到门面行** —— 它是使用者自己积累的东西，
+      //      不是开发者信息；诊断串只留异常项。
+      return '共 ${_songs.length} 首　已评 $_ratedCount$hit';
     }
     return '手机版 · 曲库 $kBuild';
   }
 
   /// N10：诊断串 —— 从标题正下方**挪到列表底部**的小字。
   ///
-  /// 🔴 这是「换位置」，不是「隐藏」：这三条计数在排查问题时是唯一线索，
+  /// 🔴 这是「换位置」，不是「隐藏」：这几条计数在排查问题时是唯一线索，
   ///    恒常显示（零值也显示）的纪律一条不改，见下面对 N6 踩坑的引用。
+  /// N11：已评数升到门面行（_subtitle），这里只留**异常项**，
+  ///      但「已滤掉 N 首」零值也照常显示 —— 它是判断扫描是否正常的第一条线索。
   Widget _diagnosticsLine() {
     if (_stage != 'ready') return const SizedBox.shrink();
     // 🔴 N6 踩坑修正（详见 节点进度.md §二十二）：
     //   旧写法「零值时整段消失」，而「评分一条都没匹配上」恰恰就是零值，
     //   结果失败在界面上看起来像「功能没做出来」，用户无法提供任何线索。
     final int orphan = _stars.length - _ratedCount;
-    final String star = '已评 $_ratedCount 首'
-        '${orphan > 0 ? '（另有 $orphan 条找不到对应文件）' : ''}';
-    final String dup =
-        _sameNameGroups > 0 ? ' · ⚠️ $_sameNameGroups 组同名' : '';
-    final String extra =
-        _filteredOut > 0 ? ' · 已滤掉 $_filteredOut 首铃声/提示音' : '';
+    final String star =
+        orphan > 0 ? ' · ⚠️ 另有 $orphan 条评分找不到对应文件' : '';
+    final String dup = _sameNameGroups > 0 ? ' · ⚠️ $_sameNameGroups 组同名' : '';
     return Padding(
-      padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
+      padding: const EdgeInsets.fromLTRB(0, 8, 0, 8),
       child: Text(
-        '$star$dup$extra',
+        '已滤掉 $_filteredOut 首铃声/提示音$star$dup',
         maxLines: 2,
-        style: TextStyle(fontSize: 11, color: pt.textLow, height: 1.4),
+        style: TextStyle(fontSize: TS.xs, color: pt.textLow, height: 1.5),
       ),
+    );
+  }
+
+  // ===== N11 P1：没有列表可看时的状态页 =====
+  //
+  // 为什么必须做：空曲库 / 扫描中 / 无权限 是**首次打开必经的三个画面**，
+  // N10 里它们只是几行单调文字 —— 用户第一次见到的就是最丑的那一屏。
+  // 走查报告把它列为 P1（落码前必须处理）。
+  //
+  // 版式 = 唱片内页语言：**左对齐**（不是居中）、上方 48 大留白、
+  // 23 级标题 + 13 级正文、零装饰（无插图、无卡片框、无投影）。
+  // 三个状态共用同一套骨架，差别只在文案与动作按钮 —— 版式统一才像一本书，
+  // 每个状态各设计一套只会变成三张不同的海报。
+  Widget _stateView({
+    required String title,
+    String? body,
+    Widget? action,
+    bool skeleton = false,
+  }) {
+    return ListView(
+      padding: const EdgeInsets.only(top: 48, bottom: 24),
+      children: <Widget>[
+        Text(
+          title,
+          style: TextStyle(
+            fontSize: TS.md,
+            fontWeight: FontWeight.w700,
+            color: pt.text,
+            height: 1.3,
+            letterSpacing: 0.4,
+          ),
+        ),
+        if (body != null) ...<Widget>[
+          const SizedBox(height: 12),
+          Text(
+            body,
+            style: TextStyle(
+              fontSize: TS.xs,
+              color: pt.muted,
+              height: 1.75,
+              letterSpacing: 0.2,
+            ),
+          ),
+        ],
+        if (action != null) ...<Widget>[
+          const SizedBox(height: 24),
+          Align(alignment: Alignment.centerLeft, child: action),
+        ],
+        if (skeleton) ...<Widget>[
+          const SizedBox(height: 36),
+          for (int i = 0; i < 3; i++) _skeletonRow(i),
+        ],
+      ],
+    );
+  }
+
+  /// 扫描中的「列表即将出现」骨架：三条 40px 色块 + 两条横条。
+  /// **刻意不闪动** —— 动效在这里纯属炫技，且省电是战略层目标。
+  Widget _skeletonRow(int i) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 20),
+      child: Row(
+        children: <Widget>[
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: pt.raised,
+              borderRadius: BorderRadius.circular(4),
+            ),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Container(
+                  width: 120.0 + (i % 3) * 34,
+                  height: 12,
+                  color: pt.raised,
+                ),
+                const SizedBox(height: 8),
+                Container(
+                  width: 72.0 + (i % 2) * 26,
+                  height: 10,
+                  // 用 raised 而不是 panel：panel(#1B1917) 压在 ink(#131110) 上几乎看不见，
+                  // 骨架就只剩一条线。层级改由**高度**区分（12 对 10），不靠色差。
+                  color: pt.raised,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 主动作按钮：赭石实底。**全 App 只有两处用赭石实底** ——
+  /// 播放键和这里（「授予权限」是首次打开唯一必须做的事）。
+  Widget _primaryAction(String label, VoidCallback onTap) {
+    return TextButton(
+      style: TextButton.styleFrom(
+        backgroundColor: pt.accent,
+        foregroundColor: pt.ink,
+        minimumSize: const Size(0, 44),
+        padding: const EdgeInsets.symmetric(horizontal: 22),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+        textStyle: const TextStyle(
+          fontSize: TS.xs,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.8,
+        ),
+      ),
+      onPressed: onTap,
+      child: Text(label),
+    );
+  }
+
+  /// 次动作按钮：1px 细线描边，无填充。描边宽度 1 —— N11 的线只有这一种粗细。
+  Widget _outlineAction(String label, VoidCallback onTap) {
+    return TextButton(
+      style: TextButton.styleFrom(
+        foregroundColor: pt.text,
+        side: BorderSide(color: pt.line, width: 1),
+        minimumSize: const Size(0, 44),
+        padding: const EdgeInsets.symmetric(horizontal: 22),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+        textStyle: const TextStyle(fontSize: TS.xs, letterSpacing: 0.8),
+      ),
+      onPressed: onTap,
+      child: Text(label),
     );
   }
 
   Widget _body() {
     if (_stage == 'checking' || _stage == 'loading') {
-      return _hint('正在读取手机里的音乐…');
+      return _stateView(
+        title: '正在读取',
+        body: '首次扫描约需几秒，之后每次打开都会快很多。',
+        skeleton: true,
+      );
     }
     if (_stage == 'denied') {
-      return _permissionCard();
+      return _stateView(
+        title: '需要「音乐和音频」权限',
+        body: '安卓 13 起，读取本地音乐要单独授权。\n'
+            '点下面的按钮，在系统弹窗里选「允许」。\n\n'
+            '没有它一首歌都读不到；但这个 App 不联网，'
+            '你的音乐不会离开这台手机。',
+        action: _primaryAction('授予权限', _ask),
+      );
     }
     if (_stage == 'failed') {
-      return _hint('读取失败\n\n$_err');
+      return _stateView(
+        title: '读取失败',
+        body: '$_err\n\n先点右上角 ↻ 重试一次；还是不行就把上面这行发给小U。',
+        action: _outlineAction('重试', _load),
+      );
     }
     if (_stage == 'empty') {
-      return _emptyCard();
+      return _stateView(
+        title: '一首歌都没扫到',
+        body: '最常见的两个原因：\n\n'
+            '1. 音乐被放在了 Android/data/… 里面\n'
+            '   （安卓 11 起系统不索引这个目录，任何播放器都扫不到）\n\n'
+            '2. 刚拷进来，系统媒体库还没入库\n\n'
+            '办法：把音乐挪到「内部存储 / Music /」或「Download /」，再点右上角 ↻。',
+        action: _outlineAction('重新扫描', _load),
+      );
     }
     // N10：歌全被隐藏了 —— 列表会是空的，必须说清楚为什么、怎么恢复，
     //      否则用户看到一片空白只能以为是 App 坏了。
     if (_songs.isEmpty && _hidden.isNotEmpty) {
-      return _hint('列表里的歌都被隐藏了\n\n点标题栏的「已隐藏 ${_hidden.length}」可以恢复');
+      return _stateView(
+        title: '列表里的歌都被隐藏了',
+        body: '点标题栏的「已隐藏 ${_hidden.length}」可以逐首恢复。',
+        action: _outlineAction('查看已隐藏', _showHiddenSheet),
+      );
     }
     // N7：搜索无命中 → 明确说「没找到」，绝不给一片空白。
     //（空白会让用户分不清「搜不到」和「App 坏了」）
     if (_searchText.trim().isNotEmpty && _visList().isEmpty) {
-      return _hint('没找到「${_searchText.trim()}」\n\n可以搜歌名、歌手或文件名');
+      return _stateView(
+        title: '没找到「${_searchText.trim()}」',
+        body: '可以搜歌名、歌手或文件名。',
+      );
     }
     // N10：列表 + 底部诊断串。诊断串原本挂在标题正下方（开发者信息占了门面），
     //      现在降到列表底部小字 —— 仍然可见，只是不再抢第一眼。
@@ -1210,49 +1576,38 @@ class _LibraryPageState extends State<LibraryPage> {
   }
 
   /// N7：搜索框。常驻单行 —— 放大镜 + 输入框 + 有输入才出现的 ✕。
+  ///
+  /// N11：改成 **s1 实底、零边框**。暗底上描边是无效装饰（看走查：描边+投影堆叠
+  /// = 塑料玩具感），层次交给「比页底亮一档的面板色」就够了。
+  /// 聚焦信号只保留一处：放大镜换成赭石 —— 不改变布局、不闪。
   Widget _searchField() {
-    // N8 方案二：搜索框也是「可按压元素」——奶油勾边 + 硬投影；
-    // 聚焦时描边换长春花蓝并加粗一档（信号：焦点在哪）
     final bool focused = _searchFocus.hasFocus;
     return AnimatedContainer(
       duration: const Duration(milliseconds: 150),
       curve: Curves.easeOutCubic,
-      height: 40,
-      padding: const EdgeInsets.symmetric(horizontal: 10),
+      height: 44,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
       decoration: BoxDecoration(
-        color: pt.raised,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          // N9：pop70 用奶油勾边强调，pop30 收敛为常规细线；聚焦时统一变蓝加粗
-          color: focused
-              ? pt.blue
-              : (pt.strongStrokeOnPanels ? pt.strokeStrong : pt.line),
-          width: focused ? 1.8 : (pt.strongStrokeOnPanels ? 1.4 : 1.2),
-        ),
-        // N9：pop30 的可按压元素不带投影 —— 硬投影只留给播放条
-        boxShadow: pt.shadowOnPressables
-            ? <BoxShadow>[
-                BoxShadow(
-                    color: pt.shadow, offset: Offset(0, 2), blurRadius: 0),
-              ]
-            : null,
+        color: pt.panel,
+        borderRadius: BorderRadius.circular(8),
       ),
       child: Row(
         children: <Widget>[
-          Icon(Icons.search, size: 18, color: focused ? pt.blue : pt.textLow),
+          Icon(Icons.search,
+              size: 18, color: focused ? pt.accent : pt.textLow),
           const SizedBox(width: 8),
           Expanded(
             child: TextField(
               controller: _searchCtl,
               focusNode: _searchFocus,
-              style: TextStyle(fontSize: 14, color: pt.text),
+              style: TextStyle(fontSize: TS.base, color: pt.text),
               cursorColor: pt.accent,
               textInputAction: TextInputAction.search,
               decoration: InputDecoration(
                 isDense: true,
                 border: InputBorder.none,
                 hintText: '搜索歌名 / 歌手 / 文件名',
-                hintStyle: TextStyle(fontSize: 13, color: pt.textLow),
+                hintStyle: TextStyle(fontSize: TS.xs, color: pt.textLow),
               ),
               onChanged: (String v) {
                 setState(() {
@@ -1281,108 +1636,8 @@ class _LibraryPageState extends State<LibraryPage> {
     );
   }
 
-  Widget _hint(String s) {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Text(
-          s,
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 13.5, color: pt.muted, height: 1.6),
-        ),
-      ),
-    );
-  }
-
-  Widget _permissionCard() {
-    return Center(
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
-        decoration: BoxDecoration(
-          color: pt.panel,
-          borderRadius: BorderRadius.circular(20),
-          // N9：浓度开关 —— pop70 奶油勾边+投影，pop30 细线无投影
-          border: Border.all(
-            color: pt.strongStrokeOnPanels ? pt.strokeStrong : pt.line,
-            width: pt.strongStrokeOnPanels ? 2 : 1.2,
-          ),
-          boxShadow: pt.shadowOnPressables
-              ? <BoxShadow>[
-                  BoxShadow(
-                      color: pt.shadow, offset: Offset(0, 3), blurRadius: 0),
-                ]
-              : null,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Text(
-              '需要「音乐和音频」权限',
-              style: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w600,
-                color: pt.text,
-              ),
-            ),
-            const SizedBox(height: 10),
-            Text(
-              '安卓 13 起，读取本地音乐要单独授权。\n点下面的按钮，在系统弹窗里选「允许」。',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 13, color: pt.muted, height: 1.55),
-            ),
-            const SizedBox(height: 16),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                onPressed: () {
-                  _ask();
-                },
-                child: const Text('授予权限'),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _emptyCard() {
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(18),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            Text(
-              '权限没问题，但一首歌都没扫到',
-              style: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.w600,
-                color: pt.text,
-              ),
-            ),
-            const SizedBox(height: 12),
-            Text(
-              '最常见的两个原因：\n\n'
-              '1. 音乐被放在了 Android/data/… 里面\n'
-              '   （安卓 11 起系统不索引这个目录，任何播放器都扫不到）\n\n'
-              '2. 刚拷进来，系统媒体库还没入库\n\n'
-              '办法：把音乐挪到「内部存储 / Music /」或「Download /」，'
-              '再点右上角「重新扫描」。',
-              style: TextStyle(fontSize: 12.5, color: pt.muted, height: 1.6),
-            ),
-            const SizedBox(height: 18),
-            OutlinedButton(
-              onPressed: () {
-                _load();
-              },
-              child: const Text('重新扫描'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  // N11：`_hint` / `_permissionCard` / `_emptyCard` 三个旧状态视图已删除，
+  // 全部并入上面的 `_stateView` —— 同一套版式，只换文案与动作按钮。
 
   /// N6：5 颗可点的小星。
   /// ⚠️ 星星自己得**吃掉点击事件**（HitTestBehavior.opaque），否则会穿透到整行的
@@ -1403,17 +1658,14 @@ class _LibraryPageState extends State<LibraryPage> {
                 }
               : null,
           child: Padding(
-            // 左右各 2px：把点击热区从 16px 撑到 20px，手指才点得准
-            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-            child: Transform.rotate(
-              // N8 方案二·贴纸感：点亮的星按位置交替歪一点点。
-              // N9：歪不歪由主题定 —— pop30「精密潮玩」不歪（浓度开关 stickerStars）
-              angle: on && pt.stickerStars ? (i.isEven ? 0.07 : -0.07) : 0,
-              child: Icon(
-                on ? Icons.star_rounded : Icons.star_outline_rounded,
-                size: 17,
-                color: on ? pt.accent : pt.starOff,
-              ),
+            // 左右 2px / 上下 5px：把点击热区从 16px 撑到 20×26，手指才点得准
+            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 5),
+            // N11：去掉 N8 的「贴纸歪斜」—— 字距与对齐是这一版的语言，
+            // 歪一点点的星在 17px 曲名旁边只会显得没对齐。
+            child: Icon(
+              on ? Icons.star_rounded : Icons.star_outline_rounded,
+              size: 16,
+              color: on ? pt.accent : pt.starOff,
             ),
           ),
         );
@@ -1424,14 +1676,11 @@ class _LibraryPageState extends State<LibraryPage> {
   Widget _songList() {
     // N7：列表吃的是**过滤后的可见列表**，不是 _songs 本身。
     final List<_Song> vis = _visList();
-    return ListView.separated(
-      padding: const EdgeInsets.only(bottom: 12),
+    return ListView.builder(
+      // N11：**去掉分隔线**。每行自带 12px 上下内边距呼吸，
+      // 满屏横线是最典型的「无意义火花线」——装饰必须强化品牌，否则不加。
+      padding: const EdgeInsets.only(bottom: 8),
       itemCount: vis.length,
-      separatorBuilder: (BuildContext c, int i) => Divider(
-        height: 1,
-        thickness: 1,
-        color: pt.line,
-      ),
       itemBuilder: (BuildContext c, int i) {
         final _Song m = vis[i];
         final bool playing = _isPlaying(m); // N7：比对象，不比下标
@@ -1448,78 +1697,93 @@ class _LibraryPageState extends State<LibraryPage> {
             if (ri >= 0) _play(ri);
             _searchFocus.unfocus(); // 收起键盘，别挡住播放条
           },
-          child: Container(
-            // N8 方案二：正在播放的行用奶油白勾边 + 面板底「勾」出来；
-            // 没在播的行不加任何装饰 —— 勾边只给重点，满屏勾边等于没有重点
-            decoration: playing
-                ? BoxDecoration(
-                    color: pt.panel,
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: pt.strokeStrong, width: 1.6),
-                  )
-                : null,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 11),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
-              children: <Widget>[
-                // N10：封面 48px（圆角 6 = 照片卡片的圆角，不是玩具的圆角）。
-                //     没有内嵌封面的歌走兜底：文件名 hash 出的暖色块 + 首字。
-                _cover(m),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      // 第一行：曲名（左组·这是什么歌） | 时长（右组·它的状态）
-                      Row(
+          child: Stack(
+            children: <Widget>[
+              Container(
+                // N11：正在播放 = **s1 面板底 + 左侧 2px 赭石竖线**。
+                // 取代 N10 的奶油勾边：暗底上描边是无效装饰，
+                // 而「哪首在播」这件事只需要一处信号，不需要框住整行。
+                decoration: playing
+                    ? BoxDecoration(
+                        color: pt.panel,
+                        borderRadius: BorderRadius.circular(4),
+                      )
+                    : null,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                child: Row(
+                  children: <Widget>[
+                    // N11：封面 40px（N10 是 48）—— 字升到 17 之后，
+                    // 封面再占 48 会把曲名挤到 8 个字以内。
+                    _cover(m),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: <Widget>[
-                          Expanded(
-                            child: Text(
-                              m.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 15,
-                                color: playing ? pt.accent : pt.text,
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 16),
-                          // N10：时长**故意不套**展示体数字 ——
-                          // 那个字体只有 700 粗，会比 500 的中文曲名还重，抢主角的戏。
-                          // 走系统字 12px + 弱化色，安静待在右边。
                           Text(
-                            m.dur,
+                            m.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 12,
-                              color: playing ? pt.accentSoft : pt.textLow,
+                              fontSize: TS.base,
+                              fontWeight: FontWeight.w600,
+                              color: playing ? pt.accentSoft : pt.text,
+                              height: 1.25,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            m.artist.isEmpty ? '未知歌手' : m.artist,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: TS.xs,
+                              color: pt.muted,
+                              height: 1.2,
                             ),
                           ),
                         ],
                       ),
-                      const SizedBox(height: 3),
-                      // 第二行：歌手（左组·与曲名强绑定） | 星级（右组·它的状态）
-                      Row(
-                        children: <Widget>[
-                          Expanded(
-                            child: Text(
-                              m.artist.isEmpty ? '未知歌手' : m.artist,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style:
-                                  TextStyle(fontSize: 12, color: pt.muted),
-                            ),
+                    ),
+                    const SizedBox(width: 12),
+                    // 右组：时长在上、星级在下（**两行**，不是一行）。
+                    //
+                    // 为什么不是预览里那种「时长 + 星」并排一行：393dp 上并排要占
+                    // 137px，曲名只剩 ~126px（约 7 个汉字）——「能扫读」是
+                    // Design Context 的硬约束（通勤晃动场景），宁可牺牲一点整洁。
+                    // 两行只占 100px，曲名拿到 163px。
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        // 数字用 tabular 等宽 —— 滚动时右边缘不跳（OpenType 特性，
+                        // 不用 SpaceGrotesk：那个只有 700 粗，会比 w600 的曲名还重）。
+                        Text(
+                          m.dur,
+                          style: TextStyle(
+                            fontSize: TS.xs,
+                            color: pt.muted,
+                            fontFeatures: const <FontFeature>[
+                              FontFeature.tabularFigures()
+                            ],
                           ),
-                          const SizedBox(width: 16),
-                          _starsRow(m), // N6：5 颗可点的星
-                        ],
-                      ),
-                    ],
-                  ),
+                        ),
+                        const SizedBox(height: 2),
+                        _starsRow(m), // N6：5 颗可点的星
+                      ],
+                    ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+              if (playing)
+                Positioned(
+                  left: 0,
+                  top: 10,
+                  bottom: 10,
+                  child: Container(width: 2, color: pt.accent),
+                ),
+            ],
           ),
         );
       },
@@ -1533,20 +1797,20 @@ class _LibraryPageState extends State<LibraryPage> {
   /// `QueryArtworkWidget` 的 `id` 是必填 int（MediaStore 歌曲 id）——
   /// 这就是 `_Song` 必须有 id 字段的原因：没有它，封面取不出来。
   ///
-  /// `size: 160` 是**解码尺寸**：列表只显示 48dp，压到 160 省内存也省电
-  /// （战略层：省电优先；48dp 在 3x 屏上也才 144px，160 够用）。
+  /// `size: 160` 是**解码尺寸**：列表只显示 40dp，压到 160 省内存也省电
+  /// （战略层：省电优先；40dp 在 3x 屏上也才 120px，160 够用）。
   Widget _cover(_Song m) {
     return SizedBox(
-      width: 48,
-      height: 48,
+      width: 40,
+      height: 40,
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BorderRadius.circular(4),
         child: QueryArtworkWidget(
           id: m.id,
           type: ArtworkType.AUDIO,
-          artworkWidth: 48,
-          artworkHeight: 48,
-          artworkBorder: BorderRadius.circular(6),
+          artworkWidth: 40,
+          artworkHeight: 40,
+          artworkBorder: BorderRadius.circular(4),
           artworkFit: BoxFit.cover,
           artworkQuality: FilterQuality.medium,
           quality: 70,
@@ -1558,67 +1822,45 @@ class _LibraryPageState extends State<LibraryPage> {
     );
   }
 
-  /// 没有内嵌封面的歌（flac 很常见）：文件名 hash → 暖色块 + 首字。
+  /// 没有内嵌封面的歌（flac 很常见，110 首里占 75%）：文件名 hash → 暖色块 + 首字。
   ///
-  /// 为什么用**固定色板**而不是 hash 算 HSL：hash 出来的颜色不可控，
-  /// 偶尔会撞出难看的色相，直接破坏暖胶调性。这 6 个色是挑过的暖棕 / 苔绿。
+  /// N11 改法：不再用「6 个挑过的固定色」，而是**锁死色域的生成色**——
+  /// 色相 18°–62°、彩度 22–30%、明度 26–32%。
+  /// 目的：110 首混排时**能互相区分，但绝不跳出整体调性**。
+  /// （impeccable："As you move toward white or black, reduce chroma"；
+  ///   走查报告「生成色块收敛」条已核过。）
   Widget _coverFallback(_Song m) {
-    final int h = _hash(m.fileName);
-    final Color bg = _kFallbackCovers[h % _kFallbackCovers.length];
-    final String ch = m.title.isEmpty ? '?' : m.title.substring(0, 1);
+    final Color bg = _coverColor(m);
     return Container(
-      width: 48,
-      height: 48,
+      width: 40,
+      height: 40,
       color: bg,
       alignment: Alignment.center,
       child: Text(
-        ch,
+        _firstChar(m.title),
         style: const TextStyle(
-          fontSize: 18,
+          fontSize: 16,
           fontWeight: FontWeight.w500,
-          color: Color(0xFFF2E8D9),
+          color: Color(0xFFEDE6DA),
         ),
       ),
     );
   }
 
-  /// 自己写 hash，不用 `String.hashCode` —— 保证跨版本、跨运行都稳定：
-  /// 同一首歌在任何手机上永远拿到同一个颜色，不会今天棕明天绿。
-  static int _hash(String s) {
-    int h = 0;
-    for (int i = 0; i < s.length; i++) {
-      h = (h * 31 + s.codeUnitAt(i)) & 0x7fffffff;
-    }
-    return h;
-  }
-
-  static const List<Color> _kFallbackCovers = <Color>[
-    Color(0xFF6B4A2F), // 深棕
-    Color(0xFF7A5230), // 琥珀棕
-    Color(0xFF5C4A32), // 灰棕
-    Color(0xFF8A6A3A), // 焦糖
-    Color(0xFF4E5B3C), // 苔绿
-    Color(0xFF6B5A3E), // 暖橄榄
-  ];
+  // N11：`_coverColor` / `_firstChar` / `_hash` 已提到文件顶层的公共函数 ——
+  // 播放页的图版（_NowPlayingPage）也要用同一套色，写在类里就跨不过去了。
 
   /// 底部播放条：曲名 + 歌手 + 进度条 + 时间 + ⏮ ⏯ ⏭
   Widget _playerBar() {
     final _Song s = _songs[_index];
     return Container(
-      margin: const EdgeInsets.only(top: 6, bottom: 10),
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 6),
+      // N11：**通栏腰封** —— 无圆角、无描边、无投影，
+      // 只用「顶部 1px 细线 + s1 面板色」与列表分开。
+      // 全 App 只保留这一处面板色，它必须是唯一的主角框（N8/N9 的圆角卡片语言退场）。
+      padding: const EdgeInsets.fromLTRB(20, 12, 20, 6),
       decoration: BoxDecoration(
         color: pt.panel,
-        borderRadius: BorderRadius.circular(20),
-        // 播放条是全 App 的「主角框」：勾边+硬投影两套主题都保留，
-        // 只有勾边强弱随浓度走（pop30 换成细一点的常规线）
-        border: Border.all(
-          color: pt.strongStrokeOnPanels ? pt.strokeStrong : pt.line,
-          width: pt.strongStrokeOnPanels ? 2 : 1.2,
-        ),
-        boxShadow: <BoxShadow>[
-          BoxShadow(color: pt.shadow, offset: Offset(0, 3), blurRadius: 0),
-        ],
+        border: Border(top: BorderSide(color: pt.line, width: 1)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -1641,18 +1883,24 @@ class _LibraryPageState extends State<LibraryPage> {
                               s.title,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
+                              // N11：曲名回到主文字色 —— 赭石的预算只给
+                              // 「正在播放的列表行」和「播放键」，播放条再抢一份就滥了。
                               style: TextStyle(
-                                fontSize: 14,
-                                fontWeight: FontWeight.w700,
-                                color: pt.accent,
+                                fontSize: TS.base,
+                                fontWeight: FontWeight.w600,
+                                color: pt.text,
+                                height: 1.2,
                               ),
                             ),
-                            const SizedBox(height: 2),
+                            const SizedBox(height: 4),
                             Text(
                               s.artist.isEmpty ? '未知歌手' : s.artist,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 11.5, color: pt.muted),
+                              style: TextStyle(
+                                  fontSize: TS.xs,
+                                  color: pt.muted,
+                                  height: 1.2),
                             ),
                           ],
                         ),
@@ -1665,8 +1913,14 @@ class _LibraryPageState extends State<LibraryPage> {
               ),
               IconButton(
                 onPressed: _prev,
-                icon: Icon(Icons.skip_previous),
+                icon: const Icon(Icons.skip_previous),
                 color: pt.text,
+                iconSize: 24,
+                padding: EdgeInsets.zero,
+                // 38 宽而不是默认 48：给新加的模式按钮腾地方，
+                // 否则曲名可用宽度会从 ~203 掉到 ~153（≈8 个汉字，太挤）
+                constraints:
+                    const BoxConstraints.tightFor(width: 38, height: 44),
                 tooltip: '上一首',
               ),
               StreamBuilder<PlayerState>(
@@ -1674,7 +1928,8 @@ class _LibraryPageState extends State<LibraryPage> {
                 builder:
                     (BuildContext c, AsyncSnapshot<PlayerState> snap) {
                   final bool playing = snap.data?.playing ?? false;
-                  // N8 方案二：实体按键感 —— 按下整体下沉 3dp、投影消失、颜色压深
+                  // N11：按下只换色（accent → accentDeep），不位移、不加投影 ——
+                  // 「按下去沉 3dp + 投影消失」是塑料按键的语言，这一版不要。
                   return GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTapDown: (_) {
@@ -1699,30 +1954,16 @@ class _LibraryPageState extends State<LibraryPage> {
                         _player.play();
                       }
                     },
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 110),
-                      curve: Curves.easeOutCubic,
-                      width: 54,
-                      height: 54,
-                      // transform 位移不占布局空间 —— 正合适做「按下去」
-                      transform: Matrix4.translationValues(
-                          0, _playPressed ? 3 : 0, 0),
+                    child: Container(
+                      width: 44,
+                      height: 44,
                       decoration: BoxDecoration(
                         color: _playPressed ? pt.accentDeep : pt.accent,
                         shape: BoxShape.circle,
-                        border: Border.all(color: pt.strokeStrong, width: 2),
-                        boxShadow: _playPressed
-                            ? <BoxShadow>[]
-                            : <BoxShadow>[
-                                BoxShadow(
-                                    color: pt.shadow,
-                                    offset: Offset(0, 3),
-                                    blurRadius: 0),
-                              ],
                       ),
                       child: Icon(
                         playing ? Icons.pause : Icons.play_arrow,
-                        size: 32,
+                        size: 24,
                         color: pt.ink, // 图标「挖空」成底色 —— 印刷感，不是系统感
                       ),
                     ),
@@ -1731,9 +1972,41 @@ class _LibraryPageState extends State<LibraryPage> {
               ),
               IconButton(
                 onPressed: _next,
-                icon: Icon(Icons.skip_next),
+                icon: const Icon(Icons.skip_next),
                 color: pt.text,
+                iconSize: 24,
+                padding: EdgeInsets.zero,
+                constraints:
+                    const BoxConstraints.tightFor(width: 38, height: 44),
                 tooltip: '下一首',
+              ),
+              // N11 追加（十一 16:42「加」）：模式档位也要在播放条上可见、可切。
+              //
+              // 为什么放最右、只给图标不给文字：
+              //   · 放最右 = 紧挨传输控件，拇指区，不打断「曲名 → 播放键」这条主线
+              //   · 只给图标 = 播放条横向本来就紧，文字会把曲名挤掉 60px
+              //   · 图标本身能表意（↻ / ⇄ / ↻¹），点一下还有 toast 报档位名
+              // 为什么必须用 ValueListenableBuilder：档位存在 _mode 里，
+              //   这里不订阅就只会在整页重建时更新（而播放条平时不重建）。
+              ValueListenableBuilder<_PlayMode>(
+                valueListenable: _mode,
+                builder: (BuildContext c, _PlayMode m, Widget? _) {
+                  final bool custom = m != _PlayMode.sequence;
+                  return IconButton(
+                    onPressed: () {
+                      // 先切（同步生效），再报档位名 —— 32px 的图标变化太细，
+                      // 不报一句，点完会怀疑自己点没点上。
+                      _cyclePlayMode();
+                      _toast(m.next.label);
+                    },
+                    icon: Icon(m.icon, size: 20),
+                    color: custom ? pt.accent : pt.textLow,
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints.tightFor(width: 34, height: 44),
+                    tooltip: m.label,
+                  );
+                },
               ),
             ],
           ),
@@ -1760,12 +2033,13 @@ class _LibraryPageState extends State<LibraryPage> {
               children: <Widget>[
                 SliderTheme(
                   data: SliderTheme.of(context).copyWith(
-                    // N8 方案二：轨道加粗到 4dp，进度是「正在发生」的事，配得上橙
-                    trackHeight: 4,
+                    // N11：轨道 4→3dp、拇指 7→6dp —— 进度是信息，不是装饰。
+                    // 细轨 + 小拇指读起来像一条印刷的刻度线。
+                    trackHeight: 3,
                     thumbShape: const RoundSliderThumbShape(
-                        enabledThumbRadius: 7, elevation: 0),
+                        enabledThumbRadius: 6, elevation: 0),
                     overlayShape:
-                        const RoundSliderOverlayShape(overlayRadius: 14),
+                        const RoundSliderOverlayShape(overlayRadius: 12),
                   ),
                   child: Slider(
                     value: val,
@@ -1795,22 +2069,24 @@ class _LibraryPageState extends State<LibraryPage> {
                     children: <Widget>[
                       Text(
                         _mmss(posMs),
+                        // N11：不用 SpaceGrotesk（只有 700 粗，比 w600 曲名还重），
+                        // 改系统字 + tabular 等宽 —— 时间走动时数字不抖。
                         style: TextStyle(
-                            fontFamily: kNumFont,
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
+                            fontSize: TS.xs,
                             color: pt.muted,
-                            letterSpacing: 0.3),
+                            fontFeatures: const <FontFeature>[
+                              FontFeature.tabularFigures()
+                            ]),
                       ),
                       const Spacer(),
                       Text(
                         _mmss(totalMs),
                         style: TextStyle(
-                            fontFamily: kNumFont,
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
+                            fontSize: TS.xs,
                             color: pt.muted,
-                            letterSpacing: 0.3),
+                            fontFeatures: const <FontFeature>[
+                              FontFeature.tabularFigures()
+                            ]),
                       ),
                     ],
                   ),
@@ -1840,6 +2116,9 @@ class _LibraryPageState extends State<LibraryPage> {
           onNext: _next,
           onPrev: _prev,
           onSleep: _setSleep,
+          // N11 追加：播放模式三档（顺序 / 随机 / 单曲循环）
+          mode: _mode,
+          onCycleMode: _cyclePlayMode,
         ),
       ),
     );
@@ -1893,6 +2172,8 @@ class _NowPlayingPage extends StatelessWidget {
     required this.onNext,
     required this.onPrev,
     required this.onSleep,
+    required this.mode,
+    required this.onCycleMode,
   });
 
   final AudioPlayer player;
@@ -1902,6 +2183,12 @@ class _NowPlayingPage extends StatelessWidget {
   final void Function() onNext;
   final void Function() onPrev;
   final void Function(int) onSleep;
+
+  /// N11 追加：播放模式（可监听）+ 切换回调。
+  /// 模式本身住在 `_LibraryPageState`（要持久化、要重建队列后重设），
+  /// 这里只订阅显示、点击转发 —— 播放页不持有任何播放状态。
+  final ValueListenable<_PlayMode> mode;
+  final VoidCallback onCycleMode;
 
   @override
   Widget build(BuildContext context) {
@@ -1929,6 +2216,11 @@ class _NowPlayingPage extends StatelessWidget {
 
   /// 模糊氛围背景：封面放大 → 高斯模糊 → 压一层暗色。
   /// 只在切歌时重算一次（静态），不是每帧 —— 不违背省电目标。
+  ///
+  /// N11：遮罩从 0.76 提到 **0.84** —— 0.76 会把封面糊成一层灰雾，
+  /// 既不够暗（字要用力才读得清）也不够亮（等于白糊）。压到 0.84 之后
+  /// 只剩「这首歌的余韵」一层极淡的色偏，正文对比度才真正站得住。
+  /// 没封面时不再模糊一块纯色（那纯属浪费解码），直接给页底色。
   Widget _backdrop(_Song s, PopTheme pt) {
     return Stack(
       fit: StackFit.expand,
@@ -1946,11 +2238,11 @@ class _NowPlayingPage extends StatelessWidget {
               size: 320, // 反正要糊掉，解码尺寸压小 —— 省内存省电
               quality: 55,
               keepOldArtwork: true,
-              nullArtworkWidget: Container(color: pt.panel),
+              nullArtworkWidget: Container(color: pt.ink),
             ),
           ),
         ),
-        Container(color: pt.ink.withOpacity(0.76)),
+        Container(color: pt.ink.withOpacity(0.84)),
       ],
     );
   }
@@ -1971,8 +2263,9 @@ class _NowPlayingPage extends StatelessWidget {
                 child: Text(
                   '正在播放',
                   textAlign: TextAlign.center,
+                  // N11：字距 1.5→3.2。四个字的标签，字距一松就变成「印上去的」。
                   style: TextStyle(
-                      fontSize: 13, color: pt.muted, letterSpacing: 1.5),
+                      fontSize: TS.xs, color: pt.muted, letterSpacing: 3.2),
                 ),
               ),
               IconButton(
@@ -1984,36 +2277,40 @@ class _NowPlayingPage extends StatelessWidget {
           ),
         ),
         Expanded(
-          child: Center(child: _coverWithVinyl(context, s, pt)),
+          child: Center(child: _artBlock(s, pt)),
         ),
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
+          padding: const EdgeInsets.symmetric(horizontal: 20),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
+              // N11：曲名 22→40。这是全 App 唯一的 40 级字号 ——
+              // 播放页是「内页」，曲名就是标题。
               Text(
                 s.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                    fontSize: 22,
+                    fontSize: TS.xl,
                     fontWeight: FontWeight.w700,
                     color: pt.text,
-                    letterSpacing: 0.5),
+                    letterSpacing: 0.6,
+                    height: 1.25),
               ),
-              const SizedBox(height: 4),
+              const SizedBox(height: 9),
               Text(
                 s.artist.isEmpty ? '未知歌手' : s.artist,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 13, color: pt.muted),
+                style: TextStyle(
+                    fontSize: TS.xs, color: pt.muted, letterSpacing: 0.3),
               ),
-              const SizedBox(height: 6),
+              const SizedBox(height: 14),
               _starsInline(s, pt),
             ],
           ),
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 26),
         _progress(s, pt),
         const SizedBox(height: 2),
         // 顺序 / 随机 —— 十一拍板：入口跟着播放组件走
@@ -2025,24 +2322,32 @@ class _NowPlayingPage extends StatelessWidget {
     );
   }
 
-  /// 方形封面卡 + 右侧半露的黑胶唱片。
-  Widget _coverWithVinyl(BuildContext context, _Song s, PopTheme pt) {
-    final double size = MediaQuery.of(context).size.width - 96;
+  /// N11：唱片内页的「图版」—— 232px 方形色块。
+  ///
+  /// 走查修正①：播放页原本最大的元素是「没有信息的色块」（75% 的歌没封面），
+  /// 等于把最大的版面给了不承载信息的元素。现在曲目编号印在色块里，
+  /// 它变成一张有编号的图版，而不是一块色板（见 `_fallbackBig`）。
+  ///
+  /// 尺寸从「屏宽 - 96」改成**固定 232**：屏幕越宽方块越大，到了平板上
+  /// 会变成一个巨大的空色块；固定尺寸才像一张印好的图版。
+  Widget _artBlock(_Song s, PopTheme pt) {
+    const double size = 232;
     return SizedBox(
       width: size,
       height: size,
       child: Stack(
+        clipBehavior: Clip.none,
         children: <Widget>[
           Positioned.fill(
             child: ClipRRect(
-              borderRadius: BorderRadius.circular(6),
+              borderRadius: BorderRadius.circular(4),
               child: QueryArtworkWidget(
                 id: s.id,
                 type: ArtworkType.AUDIO,
                 artworkFit: BoxFit.cover,
                 artworkWidth: size,
                 artworkHeight: size,
-                artworkBorder: BorderRadius.circular(6),
+                artworkBorder: BorderRadius.circular(4),
                 size: 600,
                 quality: 90,
                 keepOldArtwork: true,
@@ -2050,27 +2355,56 @@ class _NowPlayingPage extends StatelessWidget {
               ),
             ),
           ),
-          // 唱片从右侧露出约四成 —— 这是「暖胶复古」的签名元素
-          Positioned(
-            right: -size * 0.30,
-            top: size * 0.19,
-            child: CustomPaint(
-              size: Size(size * 0.62, size * 0.62),
-              painter: _VinylPainter(pt: pt),
+          // N11：黑胶唱片默认不显示（见 kShowVinyl 的说明）。
+          if (kShowVinyl)
+            Positioned(
+              right: -size * 0.30,
+              top: size * 0.19,
+              child: CustomPaint(
+                size: Size(size * 0.62, size * 0.62),
+                painter: _VinylPainter(pt: pt),
+              ),
             ),
-          ),
         ],
       ),
     );
   }
 
+  /// 没有内嵌封面时的「图版」：暖色域生成色 + 大首字 + 曲目编号。
+  ///
+  /// 编号用 fileName hash 取四位 —— **固定不变**（内页编号是收藏编号，
+  /// 不能随排序或重新扫描而漂移，所以不用 MediaStore id，也不列表下标）。
   Widget _fallbackBig(_Song s, PopTheme pt) {
+    final int h = _hash(s.fileName.isEmpty ? s.title : s.fileName);
+    final String no = (h % 10000).toString().padLeft(4, '0');
     return Container(
-      color: pt.raised,
-      alignment: Alignment.center,
-      child: Text(
-        s.title.isEmpty ? '?' : s.title.substring(0, 1),
-        style: TextStyle(fontSize: 64, color: pt.muted),
+      color: _coverColor(s),
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          Center(
+            child: Text(
+              _firstChar(s.title),
+              style: const TextStyle(
+                fontSize: 70,
+                fontWeight: FontWeight.w500,
+                color: Color(0xFFE0D6C6),
+              ),
+            ),
+          ),
+          Positioned(
+            left: 14,
+            bottom: 13,
+            child: Text(
+              'NO. $no / ${songs.length}',
+              style: TextStyle(
+                fontSize: TS.xs,
+                letterSpacing: 2.4,
+                color: const Color(0xFFE0D6C6),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -2083,7 +2417,7 @@ class _NowPlayingPage extends StatelessWidget {
         return IconButton(
           padding: EdgeInsets.zero,
           constraints: const BoxConstraints(),
-          iconSize: 24,
+          iconSize: 22,
           icon: Icon(
             k < cur ? Icons.star : Icons.star_border,
             color: k < cur ? pt.accent : pt.starOff,
@@ -2104,17 +2438,18 @@ class _NowPlayingPage extends StatelessWidget {
         if (v < 0) v = 0;
         if (v > 1) v = 1;
         return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 24),
+          padding: const EdgeInsets.symmetric(horizontal: 20),
           child: Column(
             children: <Widget>[
               SliderTheme(
                 data: SliderThemeData(
-                  trackHeight: 4,
+                  // N11：3dp 细轨 + 6dp 拇指 + 主文字色的拇指 —— 像一条刻度线。
+                  trackHeight: 3,
                   thumbShape:
-                      const RoundSliderThumbShape(enabledThumbRadius: 7),
+                      const RoundSliderThumbShape(enabledThumbRadius: 6),
                   activeTrackColor: pt.accent,
                   inactiveTrackColor: pt.line,
-                  thumbColor: pt.accentSoft,
+                  thumbColor: pt.text,
                 ),
                 child: Slider(
                   value: v,
@@ -2126,10 +2461,24 @@ class _NowPlayingPage extends StatelessWidget {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: <Widget>[
-                  Text(_mmss(cur),
-                      style: TextStyle(fontSize: 12, color: pt.muted)),
-                  Text(_mmss(total),
-                      style: TextStyle(fontSize: 12, color: pt.muted)),
+                  Text(
+                    _mmss(cur),
+                    style: TextStyle(
+                        fontSize: TS.xs,
+                        color: pt.muted,
+                        fontFeatures: const <FontFeature>[
+                          FontFeature.tabularFigures()
+                        ]),
+                  ),
+                  Text(
+                    _mmss(total),
+                    style: TextStyle(
+                        fontSize: TS.xs,
+                        color: pt.muted,
+                        fontFeatures: const <FontFeature>[
+                          FontFeature.tabularFigures()
+                        ]),
+                  ),
                 ],
               ),
             ],
@@ -2139,50 +2488,54 @@ class _NowPlayingPage extends StatelessWidget {
     );
   }
 
+  /// 播放模式按钮：点一下换一档（顺序 → 随机 → 单曲 → 顺序）。
+  ///
+  /// N11 追加：原来只有「顺序 / 随机」两档，现在是三档。
+  /// 为什么不做成弹出菜单让人选：这个按钮一天点不了几次，但**每次点都是
+  /// 「换个听法」而不是「做一次配置」** —— 循环着点比开面板快，
+  /// 而且当前档位一直写在按钮上，不用记。
   Widget _modeButton(PopTheme pt) {
-    return StreamBuilder<bool>(
-      stream: player.shuffleModeEnabledStream,
-      builder: (BuildContext c, AsyncSnapshot<bool> snap) {
-        final bool on = snap.data ?? false;
+    return ValueListenableBuilder<_PlayMode>(
+      valueListenable: mode,
+      builder: (BuildContext c, _PlayMode m, Widget? _) {
+        final bool custom = m != _PlayMode.sequence;
         return TextButton.icon(
           style: TextButton.styleFrom(
             minimumSize: const Size(0, 34),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
           ),
           icon: Icon(
-            on ? Icons.shuffle : Icons.repeat,
+            m.icon,
             size: 17,
-            color: on ? pt.accent : pt.muted,
+            // 赭石只点在图标上：非默认档位才亮，默认档位保持安静
+            color: custom ? pt.accent : pt.muted,
           ),
           label: Text(
-            on ? '随机播放' : '顺序播放',
-            style:
-                TextStyle(fontSize: 12.5, color: on ? pt.accent : pt.muted),
+            m.label,
+            style: TextStyle(
+                fontSize: TS.xs,
+                letterSpacing: 1.4,
+                color: custom ? pt.text : pt.muted),
           ),
-          onPressed: () async {
-            try {
-              await player.setShuffleModeEnabled(!on);
-            } catch (e) {
-              // 切换失败不致命
-            }
-          },
+          onPressed: onCycleMode,
         );
       },
     );
   }
 
-  /// 控件区：⏮ / 大播放键 72px / ⏭ —— 位于屏幕下半部（拇指区）。
+  /// 控件区：⏮ / 大播放键 68px / ⏭ —— 位于屏幕下半部（拇指区）。
+  /// N11：去掉描边与硬投影，只留一个赭石实心圆 —— 全页唯一的「实物」。
   Widget _controls(PopTheme pt) {
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: <Widget>[
         IconButton(
-          iconSize: 34,
+          iconSize: 32,
           icon: Icon(Icons.skip_previous, color: pt.text),
           tooltip: '上一首',
           onPressed: onPrev,
         ),
-        const SizedBox(width: 24),
+        const SizedBox(width: 36),
         StreamBuilder<PlayerState>(
           stream: player.playerStateStream,
           builder: (BuildContext c, AsyncSnapshot<PlayerState> snap) {
@@ -2196,29 +2549,24 @@ class _NowPlayingPage extends StatelessWidget {
                 }
               },
               child: Container(
-                width: 72,
-                height: 72,
+                width: 68,
+                height: 68,
                 decoration: BoxDecoration(
                   color: pt.accent,
                   shape: BoxShape.circle,
-                  border: Border.all(color: pt.strokeStrong, width: 2),
-                  boxShadow: <BoxShadow>[
-                    BoxShadow(
-                        color: pt.shadow, offset: Offset(0, 3), blurRadius: 0),
-                  ],
                 ),
                 child: Icon(
                   playing ? Icons.pause : Icons.play_arrow,
-                  size: 38,
+                  size: 36,
                   color: pt.ink,
                 ),
               ),
             );
           },
         ),
-        const SizedBox(width: 24),
+        const SizedBox(width: 36),
         IconButton(
-          iconSize: 34,
+          iconSize: 32,
           icon: Icon(Icons.skip_next, color: pt.text),
           tooltip: '下一首',
           onPressed: onNext,
@@ -2239,12 +2587,12 @@ class _NowPlayingPage extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
                 child: Text('多久以后停止播放',
-                    style: TextStyle(fontSize: 13, color: pt.muted)),
+                    style: TextStyle(fontSize: TS.xs, color: pt.muted)),
               ),
               for (final int m in const <int>[15, 30, 60])
                 ListTile(
                   title: Text('$m 分钟后',
-                      style: TextStyle(fontSize: 15, color: pt.text)),
+                      style: TextStyle(fontSize: TS.base, color: pt.text)),
                   onTap: () {
                     Navigator.pop(c);
                     onSleep(m);
