@@ -83,7 +83,7 @@ import 'package:on_audio_query/on_audio_query.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // 版本号（和 pubspec 的 version 保持一致，方便截图验收时确认装的是哪一版）
-String kBuild = 'v0.11.0 · N11';
+String kBuild = 'v0.11.1 · N11.1';
 
 // ===== 主题系统 =====
 // N11「唱片内页」：把界面当成一张印出来的唱片说明书 —— 字是主角，装饰归零。
@@ -1209,14 +1209,33 @@ class _LibraryPageState extends State<LibraryPage> {
 
   void _next() {
     if (_songs.isEmpty) return;
-    final int n = _index < 0 ? 0 : (_index + 1) % _songs.length;
-    _play(n);
+    // 🔴 N11.1 修（2026-12-03 真机反馈：「随机实际是下一首，没有随机」）：
+    //
+    // 原来这里是 `(_index + 1) % _songs.length` 然后 _play(n) ——
+    // **纯按下标算，完全绕过播放器的 shuffle 顺序**。
+    // 后果：自动播完切歌（播放器管，会随机）与手动点 ⏭（按列表顺序）
+    // 是两套逻辑，于是「随机」在手动切歌时表现得跟顺序一模一样。
+    //
+    // 正确做法：问播放器「下一首是谁」，让它按自己的 shuffle 顺序走。
+    // 队列还没建（极少数情况）才退回按下标。
+    if (_sources == null) {
+      _play(_index < 0 ? 0 : (_index + 1) % _songs.length);
+      return;
+    }
+    _player.seekToNext();
   }
 
   void _prev() {
     if (_songs.isEmpty) return;
-    final int n = _index < 0 ? 0 : (_index - 1 + _songs.length) % _songs.length;
-    _play(n);
+    // 同 _next：上一首也要问播放器 —— 随机模式下「上一首」是 shuffle 顺序里的前一首，
+    // 不是列表里的前一首。按下标算会让随机模式彻底失效。
+    if (_sources == null) {
+      _play(_index < 0
+          ? 0
+          : (_index - 1 + _songs.length) % _songs.length);
+      return;
+    }
+    _player.seekToPrevious();
   }
 
   // ===== 界面 =====
