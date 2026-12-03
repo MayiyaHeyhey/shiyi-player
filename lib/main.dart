@@ -74,6 +74,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' show FontFeature, ImageFilter; // N10 模糊背景 / N11 数字等宽
 
+import 'package:flutter/foundation.dart'
+    show ValueListenable, ValueNotifier; // N11：新版 Flutter 的 material 不再导出它
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
