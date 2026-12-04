@@ -16,7 +16,7 @@
 name: shiyi_player
 description: "十一 · 接着奏乐 —— 本地离线音乐播放器（Android）"
 publish_to: 'none'
-version: 0.11.1+15
+version: 0.11.2+16
 
 environment:
   # 不写上界，兼容未来更高版本的 Dart
@@ -82,6 +82,13 @@ flutter:
       fonts:
         - asset: assets/fonts/SpaceGrotesk-Bold.ttf
           weight: 700
+
+  # N11.2：随包封面。文件名 = 歌曲文件名的 hash（见 main.dart 的 _hash），
+  #         index.json 列出实际存在的 key；没有的仍走生成色块。
+  #         为什么打进包而不是嵌进音频：嵌文件要重传 2.2GB 到手机，
+  #         打包含只是装个新 APK（+9.9MB），且不碰零联网底线。
+  assets:
+    - assets/covers/
 
   # N7：**没有 assets 了。**
   #     N6 曾在这里声明 assets/ratings_import.json（电脑版评分的种子），

@@ -74,6 +74,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' show FontFeature, ImageFilter; // N10 模糊背景 / N11 数字等宽
 
+import 'package:flutter/services.dart' show rootBundle; // N11.2：读 assets 封面索引
 import 'package:flutter/foundation.dart'
     show ValueListenable, ValueNotifier; // N11：新版 Flutter 的 material 不再导出它
 import 'package:flutter/material.dart';
@@ -83,7 +84,7 @@ import 'package:on_audio_query/on_audio_query.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // 版本号（和 pubspec 的 version 保持一致，方便截图验收时确认装的是哪一版）
-String kBuild = 'v0.11.1 · N11.1';
+String kBuild = 'v0.11.2 · N11.2';
 
 // ===== 主题系统 =====
 // N11「唱片内页」：把界面当成一张印出来的唱片说明书 —— 字是主角，装饰归零。
@@ -271,6 +272,17 @@ String _firstChar(String t) {
   final bool latin = RegExp(r'^[A-Za-z]').hasMatch(s);
   final List<int> runes = s.runes.toList();
   return String.fromCharCodes(runes.take(latin ? 2 : 1));
+}
+
+/// N11.2：随包封面的路径。查不到返回 null（调用方回落原逻辑）。
+///
+/// 键 = 文件名（含扩展名）的 hash —— 与 assets 里图片的文件名同源，
+/// 由 `_tools` 侧的脚本用同一套算法（h*31 + codeUnit，& 0x7fffffff）生成。
+/// 不用 md5 是为了**零新依赖**：这个 hash 本来就在文件里，两处复用同一个。
+String? coverAssetOf(_Song m, Set<String> keys) {
+  if (keys.isEmpty || m.fileName.isEmpty) return null;
+  final String k = _hash(m.fileName).toRadixString(16);
+  return keys.contains(k) ? 'assets/covers/$k.jpg' : null;
 }
 
 /// 界面只吃这个类 —— 插件对象一律在加载阶段就被拆成纯字符串，
@@ -503,6 +515,10 @@ class _LibraryPageState extends State<LibraryPage> {
   ///    （通知栏没有这组控件），订阅它们换不来任何正确性，只会多两层嵌套。
   final ValueNotifier<_PlayMode> _mode =
       ValueNotifier<_PlayMode>(_PlayMode.sequence);
+
+  /// N11.2：随包封面的 key 集合（读 assets/covers/index.json）。
+  /// 空集合 = 一张都没有，全部走原来的「内嵌封面 → 生成色块」链路。
+  Set<String> _coverKeys = <String>{};
   static const String _kPlayModeKey = 'shiyi_player_playmode_v1';
 
   @override
@@ -560,7 +576,20 @@ class _LibraryPageState extends State<LibraryPage> {
     await _loadHidden();
     // N11 追加：播放模式也要在第一次点歌之前读出来，否则第一首会按顺序播
     await _loadPlayMode();
+    // N11.2：随包封面索引（读不到就空集，不阻塞启动）
+    await _loadCoverIndex();
     await _load();
+  }
+
+  /// N11.2：读随包封面索引。失败一律当「没有」，绝不让它拖住启动。
+  Future<void> _loadCoverIndex() async {
+    try {
+      final String raw = await rootBundle.loadString('assets/covers/index.json');
+      final List<dynamic> list = jsonDecode(raw) as List<dynamic>;
+      _coverKeys = list.map((dynamic e) => e.toString()).toSet();
+    } catch (e) {
+      _coverKeys = <String>{};
+    }
   }
 
   /// N11 追加：读上次的播放模式（读不到就用「顺序」）。
@@ -1821,6 +1850,26 @@ class _LibraryPageState extends State<LibraryPage> {
   /// `size: 160` 是**解码尺寸**：列表只显示 40dp，压到 160 省内存也省电
   /// （战略层：省电优先；40dp 在 3x 屏上也才 120px，160 够用）。
   Widget _cover(_Song m) {
+    // N11.2：随包封面优先（内嵌封面那 28 首仍然走下面的 QueryArtworkWidget）
+    final String? asset = coverAssetOf(m, _coverKeys);
+    if (asset != null) {
+      return SizedBox(
+        width: 40,
+        height: 40,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(4),
+          child: Image.asset(
+            asset,
+            width: 40,
+            height: 40,
+            fit: BoxFit.cover,
+            // 图丢了也不能白块：回落生成色块
+            errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+                _coverFallback(m),
+          ),
+        ),
+      );
+    }
     return SizedBox(
       width: 40,
       height: 40,
@@ -2140,6 +2189,7 @@ class _LibraryPageState extends State<LibraryPage> {
           // N11 追加：播放模式三档（顺序 / 随机 / 单曲循环）
           mode: _mode,
           onCycleMode: _cyclePlayMode,
+          coverKeys: _coverKeys,
         ),
       ),
     );
@@ -2195,6 +2245,7 @@ class _NowPlayingPage extends StatelessWidget {
     required this.onSleep,
     required this.mode,
     required this.onCycleMode,
+    required this.coverKeys,
   });
 
   final AudioPlayer player;
@@ -2210,6 +2261,9 @@ class _NowPlayingPage extends StatelessWidget {
   /// 这里只订阅显示、点击转发 —— 播放页不持有任何播放状态。
   final ValueListenable<_PlayMode> mode;
   final VoidCallback onCycleMode;
+
+  /// N11.2：随包封面的 key 集合（由曲库页读好传进来，播放页自己不再读 assets）
+  final Set<String> coverKeys;
 
   @override
   Widget build(BuildContext context) {
@@ -2250,7 +2304,12 @@ class _NowPlayingPage extends StatelessWidget {
           imageFilter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
           child: Transform.scale(
             scale: 1.4,
-            child: QueryArtworkWidget(
+            child: coverAssetOf(s, coverKeys) != null
+                ? Image.asset(coverAssetOf(s, coverKeys)!,
+                    fit: BoxFit.cover,
+                    errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+                        Container(color: pt.ink))
+                : QueryArtworkWidget(
               id: s.id,
               type: ArtworkType.AUDIO,
               artworkFit: BoxFit.cover,
@@ -2353,6 +2412,7 @@ class _NowPlayingPage extends StatelessWidget {
   /// 会变成一个巨大的空色块；固定尺寸才像一张印好的图版。
   Widget _artBlock(_Song s, PopTheme pt) {
     const double size = 232;
+    final String? asset = coverAssetOf(s, coverKeys);
     return SizedBox(
       width: size,
       height: size,
@@ -2362,7 +2422,15 @@ class _NowPlayingPage extends StatelessWidget {
           Positioned.fill(
             child: ClipRRect(
               borderRadius: BorderRadius.circular(4),
-              child: QueryArtworkWidget(
+              child: asset != null
+                  ? Image.asset(asset,
+                      width: size,
+                      height: size,
+                      fit: BoxFit.cover,
+                      errorBuilder:
+                          (BuildContext c, Object e, StackTrace? st) =>
+                              _fallbackBig(s, pt))
+                  : QueryArtworkWidget(
                 id: s.id,
                 type: ArtworkType.AUDIO,
                 artworkFit: BoxFit.cover,
