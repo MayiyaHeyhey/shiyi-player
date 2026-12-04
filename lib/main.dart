@@ -84,7 +84,7 @@ import 'package:on_audio_query/on_audio_query.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // 版本号（和 pubspec 的 version 保持一致，方便截图验收时确认装的是哪一版）
-String kBuild = 'v0.11.2 · N11.2';
+String kBuild = 'v0.11.3 · N11.3';
 
 // ===== 主题系统 =====
 // N11「唱片内页」：把界面当成一张印出来的唱片说明书 —— 字是主角，装饰归零。
@@ -279,10 +279,36 @@ String _firstChar(String t) {
 /// 键 = 文件名（含扩展名）的 hash —— 与 assets 里图片的文件名同源，
 /// 由 `_tools` 侧的脚本用同一套算法（h*31 + codeUnit，& 0x7fffffff）生成。
 /// 不用 md5 是为了**零新依赖**：这个 hash 本来就在文件里，两处复用同一个。
-String? coverAssetOf(_Song m, Set<String> keys) {
-  if (keys.isEmpty || m.fileName.isEmpty) return null;
+String? coverAssetOf(_Song m, Map<String, String> index) {
+  if (index.isEmpty || m.fileName.isEmpty) return null;
+  // 快路径：文件名 hash 直接命中
   final String k = _hash(m.fileName).toRadixString(16);
-  return keys.contains(k) ? 'assets/covers/$k.jpg' : null;
+  if (index.containsKey(k)) return 'assets/covers/$k.jpg';
+  // 兜底：手机端的 DISPLAY_NAME 未必和电脑上的文件名逐字一致
+  //（大小写、空格、括号、全角半角都可能被系统或传输工具改过）。
+  // 归一化后逐条比一次 —— 49 条 × 110 首，一次构建跑一遍，代价可以忽略。
+  final String n = _normName(m.fileName);
+  if (n.isEmpty) return null;
+  for (final MapEntry<String, String> e in index.entries) {
+    if (_normName(e.value) == n) return 'assets/covers/${e.key}.jpg';
+  }
+  return null;
+}
+
+/// 文件名归一化：只留字母数字和 CJK/假名，全部小写。
+/// 目的是让「手机上的名字」和「电脑上的名字」在比较时忽略标点与大小写差异。
+String _normName(String s) {
+  final String low = s.toLowerCase();
+  final StringBuffer sb = StringBuffer();
+  for (final int r in low.runes) {
+    final bool keep = (r >= 0x30 && r <= 0x39) || // 0-9
+        (r >= 0x61 && r <= 0x7a) || // a-z
+        (r >= 0x4e00 && r <= 0x9fff) || // 中日韩统一表意
+        (r >= 0x3040 && r <= 0x30ff) || // 平假名/片假名
+        (r >= 0xac00 && r <= 0xd7af); // 韩文
+    if (keep) sb.writeCharCode(r);
+  }
+  return sb.toString();
 }
 
 /// 界面只吃这个类 —— 插件对象一律在加载阶段就被拆成纯字符串，
@@ -516,9 +542,9 @@ class _LibraryPageState extends State<LibraryPage> {
   final ValueNotifier<_PlayMode> _mode =
       ValueNotifier<_PlayMode>(_PlayMode.sequence);
 
-  /// N11.2：随包封面的 key 集合（读 assets/covers/index.json）。
-  /// 空集合 = 一张都没有，全部走原来的「内嵌封面 → 生成色块」链路。
-  Set<String> _coverKeys = <String>{};
+  /// N11.2：随包封面索引（key -> 原始文件名），读 assets/covers/index.json。
+  /// 空 = 一张都没有，全部走原来的「内嵌封面 → 生成色块」链路。
+  Map<String, String> _coverIndex = <String, String>{};
   static const String _kPlayModeKey = 'shiyi_player_playmode_v1';
 
   @override
@@ -585,10 +611,12 @@ class _LibraryPageState extends State<LibraryPage> {
   Future<void> _loadCoverIndex() async {
     try {
       final String raw = await rootBundle.loadString('assets/covers/index.json');
-      final List<dynamic> list = jsonDecode(raw) as List<dynamic>;
-      _coverKeys = list.map((dynamic e) => e.toString()).toSet();
+      final Map<String, dynamic> map = jsonDecode(raw) as Map<String, dynamic>;
+      final Map<String, String> out = <String, String>{};
+      map.forEach((String k, dynamic v) => out[k] = v.toString());
+      _coverIndex = out;
     } catch (e) {
-      _coverKeys = <String>{};
+      _coverIndex = <String, String>{};
     }
   }
 
@@ -1421,10 +1449,20 @@ class _LibraryPageState extends State<LibraryPage> {
     final String star =
         orphan > 0 ? ' · ⚠️ 另有 $orphan 条评分找不到对应文件' : '';
     final String dup = _sameNameGroups > 0 ? ' · ⚠️ $_sameNameGroups 组同名' : '';
+    // N11.2 诊断：随包封面命中几个。一个都没命中时，把第一首的真实文件名打出来 ——
+    // 手机端的 DISPLAY_NAME 与电脑上的文件名未必逐字一致，这条是唯一能取证的地方。
+    final int cov =
+        _songs.where((_Song s) => coverAssetOf(s, _coverIndex) != null).length;
+    final String coverStr =
+        ' · 封面 $cov/${_songs.length}（索引 ${_coverIndex.length}）';
+    final String dbg = (cov == 0 && _songs.isNotEmpty)
+        ? '\n诊断：${_songs.first.fileName} → '
+            '${_hash(_songs.first.fileName).toRadixString(16)}'
+        : '';
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 8, 0, 8),
       child: Text(
-        '已滤掉 $_filteredOut 首铃声/提示音$star$dup',
+        '已滤掉 $_filteredOut 首铃声/提示音$star$dup$coverStr$dbg',
         maxLines: 2,
         style: TextStyle(fontSize: TS.xs, color: pt.textLow, height: 1.5),
       ),
@@ -1851,7 +1889,7 @@ class _LibraryPageState extends State<LibraryPage> {
   /// （战略层：省电优先；40dp 在 3x 屏上也才 120px，160 够用）。
   Widget _cover(_Song m) {
     // N11.2：随包封面优先（内嵌封面那 28 首仍然走下面的 QueryArtworkWidget）
-    final String? asset = coverAssetOf(m, _coverKeys);
+    final String? asset = coverAssetOf(m, _coverIndex);
     if (asset != null) {
       return SizedBox(
         width: 40,
@@ -2189,7 +2227,7 @@ class _LibraryPageState extends State<LibraryPage> {
           // N11 追加：播放模式三档（顺序 / 随机 / 单曲循环）
           mode: _mode,
           onCycleMode: _cyclePlayMode,
-          coverKeys: _coverKeys,
+          coverIndex: _coverIndex,
         ),
       ),
     );
@@ -2245,7 +2283,7 @@ class _NowPlayingPage extends StatelessWidget {
     required this.onSleep,
     required this.mode,
     required this.onCycleMode,
-    required this.coverKeys,
+    required this.coverIndex,
   });
 
   final AudioPlayer player;
@@ -2262,8 +2300,8 @@ class _NowPlayingPage extends StatelessWidget {
   final ValueListenable<_PlayMode> mode;
   final VoidCallback onCycleMode;
 
-  /// N11.2：随包封面的 key 集合（由曲库页读好传进来，播放页自己不再读 assets）
-  final Set<String> coverKeys;
+  /// N11.2：随包封面索引（由曲库页读好传进来，播放页自己不再读 assets）
+  final Map<String, String> coverIndex;
 
   @override
   Widget build(BuildContext context) {
@@ -2304,8 +2342,8 @@ class _NowPlayingPage extends StatelessWidget {
           imageFilter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
           child: Transform.scale(
             scale: 1.4,
-            child: coverAssetOf(s, coverKeys) != null
-                ? Image.asset(coverAssetOf(s, coverKeys)!,
+            child: coverAssetOf(s, coverIndex) != null
+                ? Image.asset(coverAssetOf(s, coverIndex)!,
                     fit: BoxFit.cover,
                     errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
                         Container(color: pt.ink))
@@ -2412,7 +2450,7 @@ class _NowPlayingPage extends StatelessWidget {
   /// 会变成一个巨大的空色块；固定尺寸才像一张印好的图版。
   Widget _artBlock(_Song s, PopTheme pt) {
     const double size = 232;
-    final String? asset = coverAssetOf(s, coverKeys);
+    final String? asset = coverAssetOf(s, coverIndex);
     return SizedBox(
       width: size,
       height: size,
