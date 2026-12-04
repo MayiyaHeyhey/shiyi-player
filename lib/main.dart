@@ -289,10 +289,25 @@ String? coverAssetOf(_Song m, Map<String, String> index) {
   // 归一化后逐条比一次 —— 49 条 × 110 首，一次构建跑一遍，代价可以忽略。
   final String n = _normName(m.fileName);
   if (n.isEmpty) return null;
+  final String nNoExt = _stripExt(n);
   for (final MapEntry<String, String> e in index.entries) {
-    if (_normName(e.value) == n) return 'assets/covers/${e.key}.jpg';
+    final String c = _normName(e.value);
+    if (c == n) return 'assets/covers/${e.key}.jpg';
+    // 再退一步：忽略扩展名。手机端 DISPLAY_NAME 丢扩展名 / 换大小写都不罕见。
+    if (_stripExt(c) == nNoExt) return 'assets/covers/${e.key}.jpg';
   }
   return null;
+}
+
+/// 去掉归一化后末尾的扩展名（flac/mp3/m4a/wav…）。已经归一化成小写纯字母数字，
+/// 所以只要判断结尾是否像扩展名即可 —— 不做真解析，避免过度设计。
+String _stripExt(String s) {
+  for (final String e in const <String>['flac', 'mp3', 'm4a', 'wav', 'ogg', 'aac']) {
+    if (s.length > e.length + 2 && s.endsWith(e)) {
+      return s.substring(0, s.length - e.length);
+    }
+  }
+  return s;
 }
 
 /// 文件名归一化：只留字母数字和 CJK/假名，全部小写。
