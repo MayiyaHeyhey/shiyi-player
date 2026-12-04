@@ -84,7 +84,7 @@ import 'package:on_audio_query/on_audio_query.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // 版本号（和 pubspec 的 version 保持一致，方便截图验收时确认装的是哪一版）
-String kBuild = 'v0.11.3 · N11.3';
+String kBuild = 'v0.11.4 · N11.4';
 
 // ===== 主题系统 =====
 // N11「唱片内页」：把界面当成一张印出来的唱片说明书 —— 字是主角，装饰归零。
@@ -557,6 +557,14 @@ class _LibraryPageState extends State<LibraryPage> {
   final ValueNotifier<_PlayMode> _mode =
       ValueNotifier<_PlayMode>(_PlayMode.sequence);
 
+  /// N11.4：评分的「脏标记」。
+  ///
+  /// 🔴 为什么需要：播放页是 `Navigator.push` 出去的**另一个路由**，
+  ///    曲库页 setState 不会重建它。`_stars` 虽然是同一个 Map 对象（改了就变），
+  ///    但**没人通知播放页重绘** —— 所以点了星，数据存进去了，画面不动，
+  ///    退到列表才看见。（与 N11.1 模式按钮、N10.1 白画面同一个作用域认知。）
+  final ValueNotifier<int> _starsRev = ValueNotifier<int>(0);
+
   /// N11.2：随包封面索引（key -> 原始文件名），读 assets/covers/index.json。
   /// 空 = 一张都没有，全部走原来的「内嵌封面 → 生成色块」链路。
   Map<String, String> _coverIndex = <String, String>{};
@@ -589,6 +597,7 @@ class _LibraryPageState extends State<LibraryPage> {
     _searchFocus.dispose(); // N7
     _sleepTimer?.cancel(); // N10：睡眠定时
     _mode.dispose(); // N11：播放模式通知器
+    _starsRev.dispose(); // N11.4：评分脏标记
     _player.dispose();
     super.dispose();
   }
@@ -1096,6 +1105,7 @@ class _LibraryPageState extends State<LibraryPage> {
         if ((_stars[x.fileName] ?? 0) > 0) _ratedCount++;
       }
     });
+    _starsRev.value++; // N11.4：通知播放页重绘（它不在本页的子树里）
     _saveStars();
   }
 
@@ -2243,6 +2253,7 @@ class _LibraryPageState extends State<LibraryPage> {
           mode: _mode,
           onCycleMode: _cyclePlayMode,
           coverIndex: _coverIndex,
+          starsRev: _starsRev,
         ),
       ),
     );
@@ -2299,6 +2310,7 @@ class _NowPlayingPage extends StatelessWidget {
     required this.mode,
     required this.onCycleMode,
     required this.coverIndex,
+    required this.starsRev,
   });
 
   final AudioPlayer player;
@@ -2317,6 +2329,9 @@ class _NowPlayingPage extends StatelessWidget {
 
   /// N11.2：随包封面索引（由曲库页读好传进来，播放页自己不再读 assets）
   final Map<String, String> coverIndex;
+
+  /// N11.4：评分脏标记 —— 曲库页改分后靠它把本页叫醒
+  final ValueListenable<int> starsRev;
 
   @override
   Widget build(BuildContext context) {
@@ -2551,22 +2566,34 @@ class _NowPlayingPage extends StatelessWidget {
     );
   }
 
+  /// N11.4：星星行。
+  ///
+  /// 两处修正：
+  /// 1) 外面套 `ValueListenableBuilder` —— 评分发生在曲库页，本页必须被通知重绘；
+  /// 2) 点击热区从 22×22 放大到 30×30（原来太小，手指经常点空，
+  ///    点空和「没反应」在体感上是一回事）。
   Widget _starsInline(_Song s, PopTheme pt) {
-    final int cur = stars[s.fileName] ?? 0;
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: List<Widget>.generate(5, (int k) {
-        return IconButton(
-          padding: EdgeInsets.zero,
-          constraints: const BoxConstraints(),
-          iconSize: 22,
-          icon: Icon(
-            k < cur ? Icons.star : Icons.star_border,
-            color: k < cur ? pt.accent : pt.starOff,
-          ),
-          onPressed: () => onRate(s, k + 1),
+    return ValueListenableBuilder<int>(
+      valueListenable: starsRev,
+      builder: (BuildContext c, int _, Widget? __) {
+        final int cur = stars[s.fileName] ?? 0;
+        return Row(
+          mainAxisSize: MainAxisSize.min,
+          children: List<Widget>.generate(5, (int k) {
+            return IconButton(
+              padding: EdgeInsets.zero,
+              constraints:
+                  const BoxConstraints.tightFor(width: 30, height: 30),
+              iconSize: 22,
+              icon: Icon(
+                k < cur ? Icons.star : Icons.star_border,
+                color: k < cur ? pt.accent : pt.starOff,
+              ),
+              onPressed: () => onRate(s, k + 1),
+            );
+          }),
         );
-      }),
+      },
     );
   }
 
