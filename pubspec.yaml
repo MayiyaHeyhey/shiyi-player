@@ -83,12 +83,39 @@ flutter:
         - asset: assets/fonts/SpaceGrotesk-Bold.ttf
           weight: 700
 
+    # N11.4：思源宋体 Bold —— 标题专用（页面标题 30 / 列表曲名 17 / 播放页曲名 40）。
+    #   来源 Noto Serif SC 700（= 思源宋体 SC，同一款，只是 Google 的命名）。
+    #   **已子集化**：14.1MB → 3.06MB，字集 = GB2312 全集(6763) + 日文假名(192)
+    #   + 中文标点 + 拉丁 + 曲库实际用字。
+    #   ⚠️ 已知缺口：思源宋体 **没有韩文字形**（全量 30928 字 U+AC00 不存在）。
+    #      韩文歌名的标题会回落到系统黑体，字形会跳。要补只能换 pan-CJK 全量字体（+15MB）。
+    #   ⚠️ 子集外的新字（曲库新增的生僻字）同样会回落 → 见 视觉预览/N11-设计规范.md §11。
+    - family: SourceHanSerif
+      fonts:
+        - asset: assets/fonts/SourceHanSerifSC-Bold-Subset.ttf
+          weight: 700
+
+    # N11.4：Manrope Light —— 数字专用（时长 / 时间码）。
+    #   只切了 0-9 : . + - 五个符号（3.2KB），但保留了 tnum 特性表，
+    #   Flutter 的 FontFeature.tabularFigures() 才能真正生效（播放到 1:09→1:10 不抖）。
+    #   ⚠️ 只有数字，不含字母 —— 别拿它排任何文字。
+    - family: Manrope
+      fonts:
+        - asset: assets/fonts/Manrope-Light-Subset.ttf
+          weight: 300
+
   # N11.2：随包封面。文件名 = 歌曲文件名的 hash（见 main.dart 的 _hash），
   #         index.json 列出实际存在的 key；没有的仍走生成色块。
   #         为什么打进包而不是嵌进音频：嵌文件要重传 2.2GB 到手机，
   #         打包含只是装个新 APK（+9.9MB），且不碰零联网底线。
   assets:
     - assets/covers/
+    # N11.4：图标素材。全部 96×96 透明底纯白 PNG（4x），运行时用
+    #   Image.asset(color:…, colorBlendMode: BlendMode.srcIn) 染色。
+    #   为什么不用 Icons.*：Material 自带的是实心套系，做不出设计定稿的
+    #   「线性 + 圆润 + 粗细统一」；自绘 CustomPainter 要写 8 个 painter，
+    #   PNG 方案零新依赖、形状一比一。
+    - assets/icons/
 
   # N7：**没有 assets 了。**
   #     N6 曾在这里声明 assets/ratings_import.json（电脑版评分的种子），
