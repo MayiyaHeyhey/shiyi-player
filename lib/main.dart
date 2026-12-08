@@ -206,10 +206,24 @@ ThemeData buildAppTheme(PopTheme t) => ThemeData(
 class TS {
   const TS._();
   static const double xs = 13; // 歌手 / 时长 / 元信息 / 状态页正文
+  static const double num = 14; // 数字（时长/时间码）—— 走 Manrope，比 xs 大一档
   static const double base = 17; // 列表曲名（主角）/ 搜索框
   static const double md = 23; // 区块标题 / 状态页标题
   static const double lg = 30; // 页面标题
   static const double xl = 40; // 播放页大曲名
+}
+
+/// N11.4 字体分工 —— 规范见 视觉预览/N11-设计规范.md §2。
+///
+/// **标题类一律思源宋体 Bold**，**小字一律系统思源黑体 Regular**（安卓默认就是它，
+/// 不打包），**数字一律 Manrope Light + tabular**。
+///
+/// 为什么标题必须单独打包：安卓系统里没有可用的中文衬线体（`serif` 在多数 ROM
+/// 上回落到黑体），而这一版的视觉身份就压在「宋体标题 + 黑体小字」的对比上。
+class FT {
+  const FT._();
+  static const String serif = 'SourceHanSerif';
+  static const String num = 'Manrope';
 }
 
 /// N11 的开关：播放页右侧那半个黑胶唱片。
@@ -1345,9 +1359,10 @@ class _LibraryPageState extends State<LibraryPage> {
                         '接着奏乐',
                         style: TextStyle(
                           fontSize: TS.lg,
-                          fontWeight: FontWeight.w800,
+                          fontFamily: FT.serif, // N11.4：宋体标题
+                          fontWeight: FontWeight.w700,
                           color: pt.text,
-                          letterSpacing: 1.2,
+                          letterSpacing: 1.6,
                           height: 1.1,
                         ),
                       ),
@@ -1432,10 +1447,10 @@ class _LibraryPageState extends State<LibraryPage> {
                 ),
               const SizedBox(height: 14),
               Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 20),
-                  child: _body(),
-                ),
+                // N11.4：**去掉整块横向内边距**，下放到每一行 ——
+                //      否则「正在播放」的底色只能在 20 内边距里缩着，拉不通栏。
+                //      现在行内 padding 20、底色出血到屏幕两边（唱片封套的腰封逻辑）。
+                child: _body(),
               ),
               if (_index >= 0 && _index < _songs.length) _playerBar(),
             ],
@@ -1485,7 +1500,7 @@ class _LibraryPageState extends State<LibraryPage> {
             '${_hash(_songs.first.fileName).toRadixString(16)}'
         : '';
     return Padding(
-      padding: const EdgeInsets.fromLTRB(0, 8, 0, 8),
+      padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
       child: Text(
         '已滤掉 $_filteredOut 首铃声/提示音$star$dup$coverStr$dbg',
         maxLines: 2,
@@ -1511,7 +1526,7 @@ class _LibraryPageState extends State<LibraryPage> {
     bool skeleton = false,
   }) {
     return ListView(
-      padding: const EdgeInsets.only(top: 48, bottom: 24),
+      padding: const EdgeInsets.fromLTRB(20, 48, 20, 24),
       children: <Widget>[
         Text(
           title,
@@ -1698,11 +1713,11 @@ class _LibraryPageState extends State<LibraryPage> {
     return AnimatedContainer(
       duration: const Duration(milliseconds: 150),
       curve: Curves.easeOutCubic,
-      height: 44,
-      padding: const EdgeInsets.symmetric(horizontal: 14),
+      height: 40,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
       decoration: BoxDecoration(
         color: pt.panel,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(4),
       ),
       child: Row(
         children: <Widget>[
@@ -1720,7 +1735,7 @@ class _LibraryPageState extends State<LibraryPage> {
                 isDense: true,
                 border: InputBorder.none,
                 hintText: '搜索歌名 / 歌手 / 文件名',
-                hintStyle: TextStyle(fontSize: TS.xs, color: pt.textLow),
+                hintStyle: TextStyle(fontSize: TS.base, color: pt.textLow),
               ),
               onChanged: (String v) {
                 setState(() {
@@ -1752,6 +1767,22 @@ class _LibraryPageState extends State<LibraryPage> {
   // N11：`_hint` / `_permissionCard` / `_emptyCard` 三个旧状态视图已删除，
   // 全部并入上面的 `_stateView` —— 同一套版式，只换文案与动作按钮。
 
+  /// N11.4：统一图标入口。素材是 96×96 透明底纯白 PNG，靠 srcIn 染色。
+  ///
+  /// 为什么不用 `Icons.*`：Material 自带的是实心套系，做不出定稿要求的
+  /// 「线性 + 圆润 + 粗细统一」；这套形状来自 iconfont，只能贴图。
+  Widget _ic(String name, double size, Color color) {
+    return Image.asset(
+      'assets/icons/$name.png',
+      width: size,
+      height: size,
+      color: color,
+      colorBlendMode: BlendMode.srcIn,
+      filterQuality: FilterQuality.high,
+      gaplessPlayback: true,
+    );
+  }
+
   /// N6：5 颗可点的小星。
   /// ⚠️ 星星自己得**吃掉点击事件**（HitTestBehavior.opaque），否则会穿透到整行的
   ///    InkWell 上去，变成「想打星结果触发了播放」。嵌套手势里最内层优先，这是关键。
@@ -1771,15 +1802,12 @@ class _LibraryPageState extends State<LibraryPage> {
                 }
               : null,
           child: Padding(
-            // 左右 2px / 上下 5px：把点击热区从 16px 撑到 20×26，手指才点得准
+            // 左右 2px / 上下 5px：把点击热区从 14px 撑到 18×24，手指才点得准
             padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 5),
-            // N11：去掉 N8 的「贴纸歪斜」—— 字距与对齐是这一版的语言，
-            // 歪一点点的星在 17px 曲名旁边只会显得没对齐。
-            child: Icon(
-              on ? Icons.star_rounded : Icons.star_outline_rounded,
-              size: 16,
-              color: on ? pt.accent : pt.starOff,
-            ),
+            // N11.4：换成定稿那枚圆角星（实心=点亮，双路径空心=未点亮），
+            // 与播放页同一个素材，只是这里 14px。
+            child: _ic(on ? 'star_full' : 'star_empty', 14,
+                on ? pt.accent : pt.starOff),
           ),
         );
       }),
@@ -1813,17 +1841,12 @@ class _LibraryPageState extends State<LibraryPage> {
           child: Stack(
             children: <Widget>[
               Container(
-                // N11：正在播放 = **s1 面板底 + 左侧 2px 赭石竖线**。
-                // 取代 N10 的奶油勾边：暗底上描边是无效装饰，
-                // 而「哪首在播」这件事只需要一处信号，不需要框住整行。
-                decoration: playing
-                    ? BoxDecoration(
-                        color: pt.panel,
-                        borderRadius: BorderRadius.circular(4),
-                      )
-                    : null,
+                // N11.4：正在播放 = **s1 面板底（通栏）+ 左侧 2px 赭石竖线**。
+                // 底色不再收在 20 内边距里，而是出血到屏幕两边 —— 内容仍对齐 20。
+                // 圆角也去掉了：通栏的色块带圆角会变成「卡片」，而这是腰封。
+                decoration: playing ? BoxDecoration(color: pt.panel) : null,
                 padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                    const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
                 child: Row(
                   children: <Widget>[
                     // N11：封面 40px（N10 是 48）—— 字升到 17 之后，
@@ -1840,7 +1863,9 @@ class _LibraryPageState extends State<LibraryPage> {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               fontSize: TS.base,
-                              fontWeight: FontWeight.w600,
+                              fontFamily: FT.serif, // N11.4：宋体曲名
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 0.6,
                               color: playing ? pt.accentSoft : pt.text,
                               height: 1.25,
                             ),
@@ -1870,13 +1895,16 @@ class _LibraryPageState extends State<LibraryPage> {
                       crossAxisAlignment: CrossAxisAlignment.end,
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
-                        // 数字用 tabular 等宽 —— 滚动时右边缘不跳（OpenType 特性，
-                        // 不用 SpaceGrotesk：那个只有 700 粗，会比 w600 的曲名还重）。
+                        // N11.4：数字走 Manrope Light 14（含 tnum）。
+                        // 不用 SpaceGrotesk 了：那个只有 700 一档，比宋体曲名还重。
                         Text(
                           m.dur,
                           style: TextStyle(
-                            fontSize: TS.xs,
+                            fontSize: TS.num,
+                            fontFamily: FT.num,
+                            fontWeight: FontWeight.w300,
                             color: pt.muted,
+                            height: 1.2,
                             fontFeatures: const <FontFeature>[
                               FontFeature.tabularFigures()
                             ],
