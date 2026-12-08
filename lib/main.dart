@@ -69,9 +69,31 @@
 //      纯函数算出 —— 否则切排序后会出现「列表变了、缓存没更新」的失同步。
 //
 //  标记串：SHIYI_PLAYER_N7 —— CI 会检查它，防止本文件被模板覆盖。
+//
+//  ------------------------------------------------------------------------
+//  N11.4 节点：播放页「大黑胶」+ 列表页「转盘播放条」（视觉层重做）
+//
+//  设计依据（唯一真源）：`视觉预览/N11-设计规范.md` §8 / §12 / §12.1 / §12.2 /
+//                    §13 / §14 ＋ `_交付/_播放页还原/`（play_v2_render.html、
+//                    dock_play.html 与 播放页_v34_缩小.png / 列表页_B*.png）。
+//  🔴 本轮只动视觉层与手势层，**播放逻辑一行没删**（just_audio 队列 / 评分持久化 /
+//     睡眠定时 / 睡眠定时全部保留）。
+//  两条硬差异（不要回退）：
+//   1) 播放页**不设返回控件**（§13.2）——顶栏整条删除，返回只靠系统返回键/侧滑。
+//   2) 播放页背景**不叠加任何空气光束/彩虹层**（§14.2）——一加就发白，
+//      光只允许出现在物体表面，所以盘面直接用真实黑胶照片（掠射光自带）。
+//  ⚠️ 本轮踩过/绕过的坑：
+//   · 盘面照片的定位不能用 BoxFit —— BoxFit 只会「铺满/居中」，
+//     没法把照片里的指定点（盘心）钉到屏幕上的指定点。必须
+//     `Transform.scale(alignment: topLeft)` + `Positioned` 手算平移（见 _vinylScene）。
+//   · 模式图标 / 星星 / 闹钟全部换 assets/icons 下的 PNG（srcIn 染色）：
+//     Material 的 Icons.* 是实心套系，和定稿的「线性 + 圆润」不是一个家族（§7）。
+//   · 底栏唱针的「暂停态」是**刚体旋转**（折角保留），不是把折臂掰直——
+//     掰直在参考图里被明确否掉（§12）。
 // ============================================================================
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math; // N11.4：唱臂刚体旋转角 / 轻摆 sin / 盘面细纹圈数
 import 'dart:ui' show FontFeature, ImageFilter; // N10 模糊背景 / N11 数字等宽
 
 import 'package:flutter/services.dart' show rootBundle; // N11.2：读 assets 封面索引
@@ -398,6 +420,20 @@ extension _PlayModeX on _PlayMode {
     }
   }
 
+  /// N11.4：模式图标改走 assets/icons 的线性 PNG（与闹钟/星同族，§7）。
+  /// 上面的 IconData 只留给旧代码/回滚用，新界面一律 `_assetIcon(iconAsset)`——
+  /// Material 的 Icons.repeat 是实心套系，混进线性家族一眼就穿帮。
+  String get iconAsset {
+    switch (this) {
+      case _PlayMode.shuffle:
+        return 'shuffle';
+      case _PlayMode.single:
+        return 'repeat_one';
+      default:
+        return 'repeat';
+    }
+  }
+
   bool get shuffleOn => this == _PlayMode.shuffle;
 
   LoopMode get loop => this == _PlayMode.single ? LoopMode.one : LoopMode.all;
@@ -558,7 +594,13 @@ class _LibraryPageState extends State<LibraryPage> {
   /// 当前皮肤。State 级 getter —— 本类所有方法直接 `pt.xxx` 取用。
   PopTheme get pt => PopThemeScope.of(context);
 
-  bool _playPressed = false; // N11：主播放键「按下换色」的状态（不再位移/投影）
+  /// N11.4：取盘闸门。
+  ///
+  /// 🔴 为什么需要：`_player.stop()` 之后 `currentIndexStream` 仍可能吐出旧下标，
+  ///    而 `_index` 已被置 -1（空转盘态）—— 监听里 `idx == _index` 不成立，
+  ///    旧下标会把「已取出的唱片」又写回底栏（用户看到盘自己跳回来）。
+  ///    取盘/定时停止时置 true，任何一次新点歌（_play）复位。
+  bool _ejected = false;
 
   /// N11 追加：当前播放模式（顺序 / 随机 / 单曲循环），持久化在本地。
   ///
@@ -591,7 +633,8 @@ class _LibraryPageState extends State<LibraryPage> {
     // ⚠️ 千万别在这里再监听 processingState==completed 去手动切下一首 ——
     //    会和播放器自己的切歌叠加，表现成「一首歌没放完就跳两首」。
     _ciSub = _player.currentIndexStream.listen((int? idx) {
-      if (!mounted || idx == null || idx == _index) return;
+      // _ejected：取盘后播放器再吐旧下标也不许写回（见字段注释）
+      if (!mounted || idx == null || idx == _index || _ejected) return;
       setState(() {
         _index = idx;
         _dragMs = null;
@@ -1269,6 +1312,7 @@ class _LibraryPageState extends State<LibraryPage> {
     if (i < 0 || i >= _songs.length) return;
     final _Song s = _songs[i];
     if (!mounted) return;
+    _ejected = false; // 新点歌 ⇒ 解除取盘闸门，currentIndexStream 恢复工作
     setState(() {
       _index = i;
       _dragMs = null;
@@ -1334,12 +1378,43 @@ class _LibraryPageState extends State<LibraryPage> {
     _player.seekToPrevious();
   }
 
+  /// N11.4：播放 ↔ 暂停。底栏唱针点击/拨动、（播放页主键）共用这一份开关。
+  void _togglePlay() {
+    if (_player.playing) {
+      _player.pause();
+    } else {
+      _player.play();
+    }
+  }
+
+  /// N11.4：取盘（§12.1 条 4）——长按松手即丢弃：停播、清空当前曲，
+  /// 底栏进「空转盘」态；再点列表任意一首即恢复（点歌走的就是 _play）。
+  /// 动画（唱片飞出 260ms）在 _DockBar 里播完才调到这里，所以这里是「已飞走」之后的落点。
+  Future<void> _ejectDisc() async {
+    _ejected = true; // 先落闸，再 stop —— 顺序反了闸门就晚了
+    try {
+      await _player.stop();
+    } catch (e) {
+      // 停不掉不致命（例如播放器还没初始化）
+    }
+    if (!mounted) return;
+    setState(() {
+      _index = -1;
+      _dragMs = null;
+    });
+  }
+
   // ===== 界面 =====
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       body: SafeArea(
+        // bottom: false —— 转盘通栏必须贴到**真屏幕底**（§12.2 定稿是 731..851 整块），
+        // 留 SafeArea 底距会把黑胶托起一条缝，B 方案效果图里没有这条缝。
+        // 底栏内部文字的 bottom:12 已经是给手势区留的量（规范原值，不再叠加）。
+        top: true,
+        bottom: false,
         // N11：左右内边距从「整体 Padding」下放到各子元素 ——
         // 这样底部播放条可以**通栏**（贴到屏幕两边），像唱片封套的一条腰封。
         // 通栏是这一版的关键：留 20px 边距的圆角卡是 N8/N9 的玩具语言。
@@ -1452,7 +1527,9 @@ class _LibraryPageState extends State<LibraryPage> {
                 //      现在行内 padding 20、底色出血到屏幕两边（唱片封套的腰封逻辑）。
                 child: _body(),
               ),
-              if (_index >= 0 && _index < _songs.length) _playerBar(),
+              // N11.4：底部转盘播放条（§8.2/§12）—— 曲库就绪就常驻，
+              // 没在播时显示「空转盘」（§12.1），不再走「没歌就整条消失」的老逻辑。
+              if (_stage == 'ready') _dockBar(),
             ],
           ),
         ),
@@ -2011,250 +2088,31 @@ class _LibraryPageState extends State<LibraryPage> {
   // N11：`_coverColor` / `_firstChar` / `_hash` 已提到文件顶层的公共函数 ——
   // 播放页的图版（_NowPlayingPage）也要用同一套色，写在类里就跨不过去了。
 
-  /// 底部播放条：曲名 + 歌手 + 进度条 + 时间 + ⏮ ⏯ ⏭
-  Widget _playerBar() {
-    final _Song s = _songs[_index];
-    return Container(
-      // N11：**通栏腰封** —— 无圆角、无描边、无投影，
-      // 只用「顶部 1px 细线 + s1 面板色」与列表分开。
-      // 全 App 只保留这一处面板色，它必须是唯一的主角框（N8/N9 的圆角卡片语言退场）。
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 6),
-      decoration: BoxDecoration(
-        color: pt.panel,
-        border: Border(top: BorderSide(color: pt.line, width: 1)),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              Expanded(
-                // N10：点曲名区 → 打开全屏播放页。
-                // 提示箭头用 expand_less（向上），暗示「往上展开成整页」。
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: _openNowPlaying,
-                  child: Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              s.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              // N11：曲名回到主文字色 —— 赭石的预算只给
-                              // 「正在播放的列表行」和「播放键」，播放条再抢一份就滥了。
-                              style: TextStyle(
-                                fontSize: TS.base,
-                                fontWeight: FontWeight.w600,
-                                color: pt.text,
-                                height: 1.2,
-                              ),
-                            ),
-                            const SizedBox(height: 4),
-                            Text(
-                              s.artist.isEmpty ? '未知歌手' : s.artist,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                  fontSize: TS.xs,
-                                  color: pt.muted,
-                                  height: 1.2),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Icon(Icons.expand_less, size: 20, color: pt.textLow),
-                    ],
-                  ),
-                ),
-              ),
-              IconButton(
-                onPressed: _prev,
-                icon: const Icon(Icons.skip_previous),
-                color: pt.text,
-                iconSize: 24,
-                padding: EdgeInsets.zero,
-                // 38 宽而不是默认 48：给新加的模式按钮腾地方，
-                // 否则曲名可用宽度会从 ~203 掉到 ~153（≈8 个汉字，太挤）
-                constraints:
-                    const BoxConstraints.tightFor(width: 38, height: 44),
-                tooltip: '上一首',
-              ),
-              StreamBuilder<PlayerState>(
-                stream: _player.playerStateStream,
-                builder:
-                    (BuildContext c, AsyncSnapshot<PlayerState> snap) {
-                  final bool playing = snap.data?.playing ?? false;
-                  // N11：按下只换色（accent → accentDeep），不位移、不加投影 ——
-                  // 「按下去沉 3dp + 投影消失」是塑料按键的语言，这一版不要。
-                  return GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTapDown: (_) {
-                      setState(() {
-                        _playPressed = true;
-                      });
-                    },
-                    onTapUp: (_) {
-                      setState(() {
-                        _playPressed = false;
-                      });
-                    },
-                    onTapCancel: () {
-                      setState(() {
-                        _playPressed = false;
-                      });
-                    },
-                    onTap: () {
-                      if (playing) {
-                        _player.pause();
-                      } else {
-                        _player.play();
-                      }
-                    },
-                    child: Container(
-                      width: 44,
-                      height: 44,
-                      decoration: BoxDecoration(
-                        color: _playPressed ? pt.accentDeep : pt.accent,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        playing ? Icons.pause : Icons.play_arrow,
-                        size: 24,
-                        color: pt.ink, // 图标「挖空」成底色 —— 印刷感，不是系统感
-                      ),
-                    ),
-                  );
-                },
-              ),
-              IconButton(
-                onPressed: _next,
-                icon: const Icon(Icons.skip_next),
-                color: pt.text,
-                iconSize: 24,
-                padding: EdgeInsets.zero,
-                constraints:
-                    const BoxConstraints.tightFor(width: 38, height: 44),
-                tooltip: '下一首',
-              ),
-              // N11 追加（十一 16:42「加」）：模式档位也要在播放条上可见、可切。
-              //
-              // 为什么放最右、只给图标不给文字：
-              //   · 放最右 = 紧挨传输控件，拇指区，不打断「曲名 → 播放键」这条主线
-              //   · 只给图标 = 播放条横向本来就紧，文字会把曲名挤掉 60px
-              //   · 图标本身能表意（↻ / ⇄ / ↻¹），点一下还有 toast 报档位名
-              // 为什么必须用 ValueListenableBuilder：档位存在 _mode 里，
-              //   这里不订阅就只会在整页重建时更新（而播放条平时不重建）。
-              ValueListenableBuilder<_PlayMode>(
-                valueListenable: _mode,
-                builder: (BuildContext c, _PlayMode m, Widget? _) {
-                  final bool custom = m != _PlayMode.sequence;
-                  return IconButton(
-                    onPressed: () {
-                      // 先切（同步生效），再报档位名 —— 32px 的图标变化太细，
-                      // 不报一句，点完会怀疑自己点没点上。
-                      _cyclePlayMode();
-                      _toast(m.next.label);
-                    },
-                    icon: Icon(m.icon, size: 20),
-                    color: custom ? pt.accent : pt.textLow,
-                    padding: EdgeInsets.zero,
-                    constraints:
-                        const BoxConstraints.tightFor(width: 34, height: 44),
-                    tooltip: m.label,
-                  );
-                },
-              ),
-            ],
-          ),
-          _progressRow(),
-        ],
-      ),
-    );
-  }
-
-  Widget _progressRow() {
-    return StreamBuilder<Duration?>(
-      stream: _player.durationStream,
-      builder: (BuildContext c1, AsyncSnapshot<Duration?> ds) {
-        final int totalMs = ds.data?.inMilliseconds ?? 0;
-        return StreamBuilder<Duration>(
-          stream: _player.positionStream,
-          builder: (BuildContext c2, AsyncSnapshot<Duration> ps) {
-            final int posMs = _dragMs?.round() ?? (ps.data?.inMilliseconds ?? 0);
-            final double maxMs = totalMs > 0 ? totalMs.toDouble() : 1.0;
-            final double val =
-                posMs.clamp(0, maxMs.toInt()).toDouble();
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    // N11：轨道 4→3dp、拇指 7→6dp —— 进度是信息，不是装饰。
-                    // 细轨 + 小拇指读起来像一条印刷的刻度线。
-                    trackHeight: 3,
-                    thumbShape: const RoundSliderThumbShape(
-                        enabledThumbRadius: 6, elevation: 0),
-                    overlayShape:
-                        const RoundSliderOverlayShape(overlayRadius: 12),
-                  ),
-                  child: Slider(
-                    value: val,
-                    max: maxMs,
-                    activeColor: pt.accent,
-                    inactiveColor: pt.inset,
-                    onChanged: totalMs > 0
-                        ? (double v) {
-                            setState(() {
-                              _dragMs = v;
-                            });
-                          }
-                        : null,
-                    onChangeEnd: totalMs > 0
-                        ? (double v) {
-                            _player.seek(Duration(milliseconds: v.round()));
-                            setState(() {
-                              _dragMs = null;
-                            });
-                          }
-                        : null,
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 2),
-                  child: Row(
-                    children: <Widget>[
-                      Text(
-                        _mmss(posMs),
-                        // N11：不用 SpaceGrotesk（只有 700 粗，比 w600 曲名还重），
-                        // 改系统字 + tabular 等宽 —— 时间走动时数字不抖。
-                        style: TextStyle(
-                            fontSize: TS.xs,
-                            color: pt.muted,
-                            fontFeatures: const <FontFeature>[
-                              FontFeature.tabularFigures()
-                            ]),
-                      ),
-                      const Spacer(),
-                      Text(
-                        _mmss(totalMs),
-                        style: TextStyle(
-                            fontSize: TS.xs,
-                            color: pt.muted,
-                            fontFeatures: const <FontFeature>[
-                              FontFeature.tabularFigures()
-                            ]),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            );
-          },
+  /// N11.4：底部转盘播放条（§8.2 视觉 + §12 手势）。
+  ///
+  /// 旧的「曲名+歌手+箭头+橙圆键」腰封在本节点退役 —— 播放/暂停改由唱针承担
+  /// （§12 三块热区），曲名/歌手挪到转盘左侧，不再常驻橙色主键。
+  /// 为什么包一层 StreamBuilder：playing 决定唱臂姿态（针落盘面=播放 /
+  /// 垂放=暂停），播放状态可能来自通知栏/锁屏，必须跟着 playerStateStream 走，
+  /// 只吃本页 setState 会出现「声音暂停了、唱臂还搭在盘上」。
+  Widget _dockBar() {
+    final _Song? s =
+        (_index >= 0 && _index < _songs.length) ? _songs[_index] : null;
+    return StreamBuilder<PlayerState>(
+      stream: _player.playerStateStream,
+      builder: (BuildContext c, AsyncSnapshot<PlayerState> snap) {
+        final bool playing = snap.data?.playing ?? false;
+        return _DockBar(
+          song: s,
+          playing: playing && s != null,
+          mode: _mode,
+          coverIndex: _coverIndex,
+          onTogglePlay: _togglePlay,
+          onNext: _next,
+          onPrev: _prev,
+          onOpenPage: _openNowPlaying,
+          onCycleMode: _cyclePlayMode,
+          onEject: _ejectDisc,
         );
       },
     );
@@ -2300,6 +2158,10 @@ class _LibraryPageState extends State<LibraryPage> {
       return;
     }
     _sleepTimer = Timer(Duration(minutes: minutes), () {
+      // 定时停止 = 事实上的取盘：同样要落 _ejected 闸门，
+      // 否则 stop() 后 currentIndexStream 吐旧下标会把 _index 写回去，
+      // 底栏转盘自己又把已停的唱片「装回来」（与 _ejectDisc 同一个坑）。
+      _ejected = true;
       _player.stop();
       if (mounted) {
         setState(() {
@@ -2313,20 +2175,30 @@ class _LibraryPageState extends State<LibraryPage> {
 }
 
 // ============================================================================
-//  N10：正在播放（全屏页）
+//  N11.4：正在播放（全屏页）—— **双版本**（黑胶版 / 卡片版，左右划切换）
 //
-//  构图蓝本 = 十一给的参考图 4：深底 + 方形封面卡 + 唱片右侧半露 + 控件在下。
-//  背景 = 参考图 1 的做法（封面放大模糊 + 暗遮罩）—— **零新依赖**。
-//  不做「取色渐变」：老歌封面取色容易脏，而模糊原封面永远不会脏，它就是封面本身。
+//  版本 A「黑胶版」= play_v2_render.html + 播放页_v34_缩小.png：
+//    真实黑胶照片铺底、封面 Ø236 圆心 (43,52)、曲名右对齐 361（§14）。
+//  版本 B「卡片版」= 播放页_N11.4_终稿.png（坐标按图像素量取）：
+//    模糊封面铺底 + 方形封面 329 圆角 20 顶 88 + 左对齐曲名 + 同一套底部控件。
 //
-//  🔴 状态一律用 StreamBuilder 读播放器（currentIndex / position / playerState /
-//     shuffleModeEnabled）—— 这样无论切歌来自页面内按钮、后台自动切、还是通知栏，
-//     页面都跟着变，不会出现「显示 A 却在播 B」这种最难查的错位。
+//  切换：PageView 左右划（跟手）；偏好存 SharedPreferencesAsync['playViewVersion']，
+//  默认 0=黑胶版。**两版共用同一套播放状态**（同一个 player/回调），切版本不停歌。
 //
-//  🔴 唱片**不转**（十一拍板 1B + 战略层省电）：静态 CustomPaint 画同心圆，
-//     零动画零重绘；要照片级质感才需要换图片，但那会加体积且不能随主题变色。
+//  🔴 本页三条硬纪律（不要回退）：
+//   1) **不设返回控件**（§13.2）——顶栏整条删除，返回只靠系统返回键/侧滑。
+//   2) 黑胶版**不叠加空气光束/彩虹层**（§14.2）——一加就发白，光只在物体表面。
+//   3) 照片必须**四边渐隐到纯黑**（2026-12-08 验收圈出的色差问题）：
+//      照片暗部偏暖褐，与 #0A0908 直接接壤会留一条暖色竖带（在 x=361 竖缝处）。
+//      修法见 [_vinylScene] 的渐隐条注释（为什么不用径向渐变也写在那里）。
+//
+//  旋转（黑胶版）：**只转封面层**，照片底图静止 —— 照片自带唱臂，
+//  整图一转唱臂也跟着转就不真实了（唱片转、唱臂不动）。见 [_SpinCover]。
+//
+//  坐标系 = 整块屏幕 393×851（状态栏 24 也算在内），**不用 SafeArea**：
+//  设计稿所有 y 值都从屏幕顶真零点起算（计时图标 top:32 = 状态栏之下 8px）。
 // ============================================================================
-class _NowPlayingPage extends StatelessWidget {
+class _NowPlayingPage extends StatefulWidget {
   const _NowPlayingPage({
     required this.player,
     required this.songs,
@@ -2362,37 +2234,394 @@ class _NowPlayingPage extends StatelessWidget {
   final ValueListenable<int> starsRev;
 
   @override
+  State<_NowPlayingPage> createState() => _NowPlayingPageState();
+}
+
+class _NowPlayingPageState extends State<_NowPlayingPage> {
+  /// 双版本偏好：0 = 黑胶版（默认）/ 1 = 卡片版。
+  /// 键名写死是因为它会进用户手机的持久化层 —— 换名 = 老用户的选择静默丢失。
+  static const String _kPlayViewKey = 'playViewVersion';
+
+  int _ver = 0;
+  PageController? _pc;
+  bool _ready = false; // 偏好读完才搭 PageView，避免「先跳到 0 再跳回 1」的闪跳
+
+  @override
+  void initState() {
+    super.initState();
+    _loadVer();
+  }
+
+  @override
+  void dispose() {
+    _pc?.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadVer() async {
+    int v = 0;
+    try {
+      final String? s = await SharedPreferencesAsync().getString(_kPlayViewKey);
+      if (s == '1') v = 1;
+    } catch (e) {
+      v = 0; // 读不到就默认黑胶版，绝不因此白屏
+    }
+    if (!mounted) return;
+    setState(() {
+      _ver = v;
+      _pc = PageController(initialPage: v);
+      _ready = true;
+    });
+  }
+
+  Future<void> _saveVer() async {
+    try {
+      await SharedPreferencesAsync().setString(_kPlayViewKey, '$_ver');
+    } catch (e) {
+      // 存不下不致命：下次打开回默认版
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
     final PopTheme pt = PopThemeScope.of(context);
     return Scaffold(
       backgroundColor: pt.ink,
       body: StreamBuilder<int?>(
-        stream: player.currentIndexStream,
+        stream: widget.player.currentIndexStream,
         builder: (BuildContext c, AsyncSnapshot<int?> snap) {
-          final int i = snap.data ?? player.currentIndex ?? 0;
-          if (songs.isEmpty || i < 0 || i >= songs.length) {
+          final int i = snap.data ?? widget.player.currentIndex ?? 0;
+          if (widget.songs.isEmpty || i < 0 || i >= widget.songs.length) {
             return const SizedBox.shrink();
           }
-          final _Song s = songs[i];
-          return Stack(
-            children: <Widget>[
-              Positioned.fill(child: _backdrop(s, pt)),
-              SafeArea(child: _content(context, s, pt)),
-            ],
+          final _Song s = widget.songs[i];
+          // playing 两个版本都要用（黑胶版封面旋转），放最外层订阅一次即可
+          return StreamBuilder<PlayerState>(
+            stream: widget.player.playerStateStream,
+            builder: (BuildContext c2, AsyncSnapshot<PlayerState> ps) {
+              final bool playing = ps.data?.playing ?? false;
+              if (!_ready || _pc == null) return const SizedBox.shrink();
+              return PageView(
+                controller: _pc,
+                onPageChanged: (int v) {
+                  setState(() {
+                    _ver = v;
+                  });
+                  _saveVer();
+                },
+                children: <Widget>[
+                  _vinylVersion(s, playing, pt),
+                  _cardVersion(s, pt),
+                ],
+              );
+            },
           );
         },
       ),
     );
   }
 
-  /// 模糊氛围背景：封面放大 → 高斯模糊 → 压一层暗色。
-  /// 只在切歌时重算一次（静态），不是每帧 —— 不违背省电目标。
+  // ========================================================================
+  //  版本 A：黑胶版（§14）
+  // ========================================================================
+
+  Widget _vinylVersion(_Song s, bool playing, PopTheme pt) {
+    return Stack(
+      children: <Widget>[
+        Positioned.fill(child: _vinylScene(s, playing, pt)),
+        _clock(pt),
+        Positioned(
+          left: 32,
+          right: 32,
+          // §4：播放键底 ↔ 屏底 56（44 + 12 手势区）。控件是最后一行，
+          // 整列从 bottom:56 往上涨，曲名顶自然落在 ≈475（终稿 475±2）。
+          bottom: 56,
+          child: _bottom(s, pt),
+        ),
+      ],
+    );
+  }
+
+  /// §14.2：盘面 = 真实黑胶照片（掠射光/沟槽/盘边阴影都在照片里）。
   ///
-  /// N11：遮罩从 0.76 提到 **0.84** —— 0.76 会把封面糊成一层灰雾，
-  /// 既不够暗（字要用力才读得清）也不够亮（等于白糊）。压到 0.84 之后
-  /// 只剩「这首歌的余韵」一层极淡的色偏，正文对比度才真正站得住。
-  /// 没封面时不再模糊一块纯色（那纯属浪费解码），直接给页底色。
-  Widget _backdrop(_Song s, PopTheme pt) {
+  /// 照片 658×1407，盘心在照片 (100,25)、盘半径 ≈670（交接口径）；
+  /// 目标：盘心落屏幕 (43,52)、半径 ≈380 ⇒ scale ≈0.57，盘底 y≈432。
+  /// 硬约束「盘底不越过 y=470」（§14.2）——432 < 470 ✓。
+  ///
+  /// 定位为什么用 `Transform.scale(alignment: topLeft)` + `Positioned`：
+  /// BoxFit 只会铺满/居中/缩放，没法把照片里的指定点钉到屏幕上的指定点；
+  /// 锚在左上角缩放后平移量就是一行减法（照片 (100,25)→(56.7,14.15)→钉到
+  /// (43,52)，平移 (-13.75,+37.85)），注释里能直接验算。
+  ///
+  /// 🔴 色差修正（验收圈出）：照片暗部偏暖褐，与 #0A0908 接壤处有一条暖色竖带
+  /// （照片右缘 x≈361、下缘 y≈840）。修法 = 四边**线性渐隐**到纯黑。
+  /// 为什么不用交接里给的径向渐变样例：盘心钉在左上 (43,52)，照片的边在右下 ——
+  /// 以屏幕中心为心的径向，要么吃不到右缝（缝离中心 180，封面离中心 290），
+  /// 要么把封面一起吃掉。边缘渐隐条各管各的边：不碰盘面/封面，缝照样抹干净。
+  Widget _vinylScene(_Song s, bool playing, PopTheme pt) {
+    const double kScale = 0.57;
+    const double kPhotoW = 658;
+    const double kPhotoH = 1407;
+    const double kLeft = 43 - 100 * kScale;
+    const double kTop = 52 - 25 * kScale;
+    return Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        // 底色 = 照片自己的底色 #0A0908（不是 pt.ink）——渐隐的终点必须和它一致
+        const ColoredBox(color: Color(0xFF0A0908)),
+        Positioned(
+          left: kLeft,
+          top: kTop,
+          child: Transform.scale(
+            scale: kScale,
+            alignment: Alignment.topLeft,
+            child: Image.asset(
+              'assets/vinyl_ref.webp',
+              width: kPhotoW,
+              height: kPhotoH,
+              fit: BoxFit.none,
+              filterQuality: FilterQuality.medium,
+              // 图缺失也不能留白洞：回落到暗环境底色，页面照常可用
+              errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+                  const SizedBox(
+                width: kPhotoW,
+                height: kPhotoH,
+                child: ColoredBox(color: Color(0xFF0A0908)),
+              ),
+            ),
+          ),
+        ),
+        // ---- 四边渐隐条（透明 → #0A0908，终点精确压在照片边缘上）----
+        // 右：照片右缘 x≈361 → 306..393 的条，0.63 处全实（306+0.63*87≈361）
+        Positioned(
+          left: 306,
+          right: 0,
+          top: 0,
+          bottom: 0,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.centerLeft,
+                end: Alignment.centerRight,
+                colors: const <Color>[Color(0x000A0908), Color(0xFF0A0908)],
+                stops: const <double>[0, 0.63],
+              ),
+            ),
+          ),
+        ),
+        // 下：照片下缘 y≈840 → 780..851 的条，0.84 处全实（780+0.84*71≈840）
+        Positioned(
+          left: 0,
+          right: 0,
+          top: 780,
+          bottom: 0,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: const <Color>[Color(0x000A0908), Color(0xFF0A0908)],
+                stops: const <double>[0, 0.84],
+              ),
+            ),
+          ),
+        ),
+        // 上：照片上缘 y≈38（这块基本被封面盖住，渐隐只是兜底防缝）
+        Positioned(
+          left: 0,
+          right: 0,
+          top: 0,
+          height: 92,
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: const <Color>[
+                  Color(0xFF0A0908),
+                  Color(0xFF0A0908),
+                  Color(0x000A0908),
+                ],
+                stops: const <double>[0, 0.41, 1],
+              ),
+            ),
+          ),
+        ),
+        // 封面 Ø236，圆心同心 (43,52)（§14.1：占可见盘面 60%）——**随唱片旋转**
+        Positioned(
+          left: 43 - 118,
+          top: 52 - 118,
+          child: ClipOval(
+            child: SizedBox(
+              width: 236,
+              height: 236,
+              child: _SpinCover(playing: playing, child: _cover(s, 236)),
+            ),
+          ),
+        ),
+        // 中心孔 Ø22：#080706 + 1px rgba(237,230,218,0.16) 描边（§14.1）。
+        // 孔是「轴」，不跟着封面转 —— 转的是唱片，轴不动。
+        Positioned(
+          left: 43 - 11,
+          top: 52 - 11,
+          child: Container(
+            width: 22,
+            height: 22,
+            decoration: const BoxDecoration(
+              color: Color(0xFF080706),
+              shape: BoxShape.circle,
+              border: Border.fromBorderSide(
+                BorderSide(color: Color(0x29EDE6DA), width: 1),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 下半页（黑胶版）：曲名 / 歌手 / 星级行 / 进度条 / 时间码 / 控件。
+  /// 顺序是定稿写死的（§14）：**曲名在最上、控件在最下**，整列从下往上锚定。
+  Widget _bottom(_Song s, PopTheme pt) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        // 曲名：宋体 40 / w700 / 行高 1.22，右对齐到 361。
+        // dx=-1.5 是 §6 光学补偿（CJK 字形自带侧边距，盒子对齐 ≠ 视觉对齐）。
+        Transform.translate(
+          offset: const Offset(-1.5, 0),
+          child: Text(
+            s.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              fontSize: TS.xl,
+              fontFamily: FT.serif,
+              fontWeight: FontWeight.w700,
+              height: 1.22,
+              letterSpacing: 0.9,
+              color: pt.text,
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          s.artist.isEmpty ? '未知歌手' : s.artist,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.right,
+          style: TextStyle(
+            fontSize: TS.xs,
+            color: pt.muted,
+            letterSpacing: 0.6,
+            height: 1.2,
+          ),
+        ),
+        const SizedBox(height: 70),
+        _starsAndMode(s, pt, starDx: -3),
+        const SizedBox(height: 32),
+        _progress(s, pt),
+        const SizedBox(height: 12),
+        _times(s, pt),
+        const SizedBox(height: 28),
+        _controls(pt),
+      ],
+    );
+  }
+
+  // ========================================================================
+  //  版本 B：卡片版（播放页_N11.4_终稿.png，坐标按图量取）
+  // ========================================================================
+
+  /// 版面量取口径（1081×2340 @2.75x → dp）：封面 32..361 × 88..416（329 方、
+  /// 圆角 ≈20）；曲名墨迹顶 ≈449（盒顶 ≈442）；歌手盒顶 ≈502；星级行 ≈592；
+  /// 滑轨 663..666；时间盒顶 ≈685；主键 727..795（底 56）。
+  /// 位置全部按这张图硬锚，不走「间距令牌」——这张图就是坐标本身。
+  Widget _cardVersion(_Song s, PopTheme pt) {
+    return Stack(
+      children: <Widget>[
+        Positioned.fill(child: _blurBackdrop(s, pt)),
+        _clock(pt),
+        // 方形封面 329×329，圆角 20，左 32 顶 88（§5：状态栏 24 + 4a=64）
+        Positioned(
+          left: 32,
+          top: 88,
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(20),
+            child: SizedBox(width: 329, height: 329, child: _cover(s, 329)),
+          ),
+        ),
+        // 曲名：宋体 40 / w700，**左对齐**（与黑胶版相反，这是卡片版的身份特征）
+        Positioned(
+          left: 32,
+          right: 32,
+          top: 442,
+          child: Text(
+            s.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: TS.xl,
+              fontFamily: FT.serif,
+              fontWeight: FontWeight.w700,
+              height: 1.22,
+              letterSpacing: 0.9,
+              color: pt.text,
+            ),
+          ),
+        ),
+        Positioned(
+          left: 32,
+          right: 32,
+          top: 502,
+          child: Text(
+            s.artist.isEmpty ? '未知歌手' : s.artist,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: TS.xs,
+              color: pt.muted,
+              letterSpacing: 0.6,
+              height: 1.2,
+            ),
+          ),
+        ),
+        Positioned(
+          left: 32,
+          right: 32,
+          top: 592,
+          // 卡片版星从 x=32 起（图上墨迹左沿 32），不做黑胶版的 dx=-3 补偿
+          child: _starsAndMode(s, pt, starDx: 0),
+        ),
+        Positioned(
+          left: 32,
+          right: 32,
+          top: 658, // 12 高的进度盒：轨在盒内 +4.5 → 662.5..665.5（图上 663..666）
+          child: _progress(s, pt),
+        ),
+        Positioned(
+          left: 32,
+          right: 32,
+          top: 685,
+          child: _times(s, pt),
+        ),
+        Positioned(
+          left: 32,
+          right: 32,
+          bottom: 56, // §4：主键底 ↔ 屏底 56，与黑胶版同一口径
+          child: _controls(pt),
+        ),
+      ],
+    );
+  }
+
+  /// 卡片版背景：封面放大 → 高斯模糊 → 压一层暗（N10 的做法，零新依赖）。
+  /// 遮罩 0.84 是 N10 实测过的：0.76 会把封面糊成一层灰雾，正文对比度站不住。
+  /// 没封面时不糊一块纯色（纯属浪费解码），直接给页底色。
+  Widget _blurBackdrop(_Song s, PopTheme pt) {
+    final String? asset = coverAssetOf(s, widget.coverIndex);
     return Stack(
       fit: StackFit.expand,
       children: <Widget>[
@@ -2400,22 +2629,25 @@ class _NowPlayingPage extends StatelessWidget {
           imageFilter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
           child: Transform.scale(
             scale: 1.4,
-            child: coverAssetOf(s, coverIndex) != null
-                ? Image.asset(coverAssetOf(s, coverIndex)!,
+            child: asset != null
+                ? Image.asset(
+                    asset,
                     fit: BoxFit.cover,
-                    errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
-                        Container(color: pt.ink))
+                    errorBuilder:
+                        (BuildContext c, Object e, StackTrace? st) =>
+                            Container(color: pt.ink),
+                  )
                 : QueryArtworkWidget(
-              id: s.id,
-              type: ArtworkType.AUDIO,
-              artworkFit: BoxFit.cover,
-              artworkWidth: 480,
-              artworkHeight: 960,
-              size: 320, // 反正要糊掉，解码尺寸压小 —— 省内存省电
-              quality: 55,
-              keepOldArtwork: true,
-              nullArtworkWidget: Container(color: pt.ink),
-            ),
+                    id: s.id,
+                    type: ArtworkType.AUDIO,
+                    artworkFit: BoxFit.cover,
+                    artworkWidth: 480,
+                    artworkHeight: 960,
+                    size: 320, // 反正要糊掉，解码尺寸压小 —— 省内存省电
+                    quality: 55,
+                    keepOldArtwork: true,
+                    nullArtworkWidget: Container(color: pt.ink),
+                  ),
           ),
         ),
         Container(color: pt.ink.withOpacity(0.84)),
@@ -2423,326 +2655,268 @@ class _NowPlayingPage extends StatelessWidget {
     );
   }
 
-  Widget _content(BuildContext context, _Song s, PopTheme pt) {
-    return Column(
-      children: <Widget>[
-        Padding(
-          padding: const EdgeInsets.fromLTRB(6, 4, 6, 0),
-          child: Row(
-            children: <Widget>[
-              IconButton(
-                icon: Icon(Icons.expand_more, color: pt.text),
-                tooltip: '回到曲库',
-                onPressed: () => Navigator.pop(context),
-              ),
-              Expanded(
-                child: Text(
-                  '正在播放',
-                  textAlign: TextAlign.center,
-                  // N11：字距 1.5→3.2。四个字的标签，字距一松就变成「印上去的」。
-                  style: TextStyle(
-                      fontSize: TS.xs, color: pt.muted, letterSpacing: 3.2),
-                ),
-              ),
-              IconButton(
-                icon: Icon(Icons.timer_outlined, color: pt.muted),
-                tooltip: '睡眠定时',
-                onPressed: () => _sleepSheet(context, pt),
-              ),
-            ],
-          ),
-        ),
-        Expanded(
-          child: Center(child: _artBlock(s, pt)),
-        ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: <Widget>[
-              // N11：曲名 22→40。这是全 App 唯一的 40 级字号 ——
-              // 播放页是「内页」，曲名就是标题。
-              Text(
-                s.title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                    fontSize: TS.xl,
-                    fontWeight: FontWeight.w700,
-                    color: pt.text,
-                    letterSpacing: 0.6,
-                    height: 1.25),
-              ),
-              const SizedBox(height: 9),
-              Text(
-                s.artist.isEmpty ? '未知歌手' : s.artist,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                    fontSize: TS.xs, color: pt.muted, letterSpacing: 0.3),
-              ),
-              const SizedBox(height: 14),
-              _starsInline(s, pt),
-            ],
-          ),
-        ),
-        const SizedBox(height: 26),
-        _progress(s, pt),
-        const SizedBox(height: 2),
-        // 顺序 / 随机 —— 十一拍板：入口跟着播放组件走
-        _modeButton(pt),
-        const SizedBox(height: 4),
-        _controls(pt),
-        const SizedBox(height: 18),
-      ],
+  // ========================================================================
+  //  两版共用：封面 / 闹钟 / 星级 / 进度 / 时间 / 控件
+  // ========================================================================
+
+  /// 有随包封面用随包封面；没有就问 MediaStore；再没有用生成色块兜底。
+  Widget _cover(_Song s, double size) {
+    final String? asset = coverAssetOf(s, widget.coverIndex);
+    if (asset != null) {
+      return Image.asset(
+        asset,
+        width: size,
+        height: size,
+        fit: BoxFit.cover,
+        errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+            _coverFallback(s),
+      );
+    }
+    return QueryArtworkWidget(
+      id: s.id,
+      type: ArtworkType.AUDIO,
+      artworkFit: BoxFit.cover,
+      artworkWidth: size,
+      artworkHeight: size,
+      size: 600,
+      quality: 90,
+      keepOldArtwork: true,
+      nullArtworkWidget: _coverFallback(s),
     );
   }
 
-  /// N11：唱片内页的「图版」—— 232px 方形色块。
-  ///
-  /// 走查修正①：播放页原本最大的元素是「没有信息的色块」（75% 的歌没封面），
-  /// 等于把最大的版面给了不承载信息的元素。现在曲目编号印在色块里，
-  /// 它变成一张有编号的图版，而不是一块色板（见 `_fallbackBig`）。
-  ///
-  /// 尺寸从「屏宽 - 96」改成**固定 232**：屏幕越宽方块越大，到了平板上
-  /// 会变成一个巨大的空色块；固定尺寸才像一张印好的图版。
-  Widget _artBlock(_Song s, PopTheme pt) {
-    const double size = 232;
-    final String? asset = coverAssetOf(s, coverIndex);
-    return SizedBox(
-      width: size,
-      height: size,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: <Widget>[
-          Positioned.fill(
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(4),
-              child: asset != null
-                  ? Image.asset(asset,
-                      width: size,
-                      height: size,
-                      fit: BoxFit.cover,
-                      errorBuilder:
-                          (BuildContext c, Object e, StackTrace? st) =>
-                              _fallbackBig(s, pt))
-                  : QueryArtworkWidget(
-                id: s.id,
-                type: ArtworkType.AUDIO,
-                artworkFit: BoxFit.cover,
-                artworkWidth: size,
-                artworkHeight: size,
-                artworkBorder: BorderRadius.circular(4),
-                size: 600,
-                quality: 90,
-                keepOldArtwork: true,
-                nullArtworkWidget: _fallbackBig(s, pt),
-              ),
-            ),
-          ),
-          // N11：黑胶唱片默认不显示（见 kShowVinyl 的说明）。
-          if (kShowVinyl)
-            Positioned(
-              right: -size * 0.30,
-              top: size * 0.19,
-              child: CustomPaint(
-                size: Size(size * 0.62, size * 0.62),
-                painter: _VinylPainter(pt: pt),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  /// 没有内嵌封面时的「图版」：暖色域生成色 + 大首字 + 曲目编号。
-  ///
-  /// 编号用 fileName hash 取四位 —— **固定不变**（内页编号是收藏编号，
-  /// 不能随排序或重新扫描而漂移，所以不用 MediaStore id，也不列表下标）。
-  Widget _fallbackBig(_Song s, PopTheme pt) {
-    final int h = _hash(s.fileName.isEmpty ? s.title : s.fileName);
-    final String no = (h % 10000).toString().padLeft(4, '0');
+  /// 没封面（flac 很常见，110 首里 75%）：生成暖色块 + 大首字。
+  /// 首字/配色与列表同一套（顶层 _firstChar / _coverColor），两处视觉同源。
+  Widget _coverFallback(_Song s) {
     return Container(
       color: _coverColor(s),
-      child: Stack(
-        fit: StackFit.expand,
-        children: <Widget>[
-          Center(
-            child: Text(
-              _firstChar(s.title),
-              style: const TextStyle(
-                fontSize: 70,
-                fontWeight: FontWeight.w500,
-                color: Color(0xFFE0D6C6),
-              ),
-            ),
-          ),
-          Positioned(
-            left: 14,
-            bottom: 13,
-            child: Text(
-              'NO. $no / ${songs.length}',
-              style: TextStyle(
-                fontSize: TS.xs,
-                letterSpacing: 2.4,
-                color: const Color(0xFFE0D6C6),
-              ),
-            ),
-          ),
-        ],
+      alignment: Alignment.center,
+      child: Text(
+        _firstChar(s.title),
+        style: const TextStyle(
+          fontSize: 70,
+          fontWeight: FontWeight.w500,
+          color: Color(0xFFE0D6C6),
+        ),
       ),
     );
   }
 
-  /// N11.4：星星行。
+  /// 右上计时图标（§14.1，两版同位置）。点击 = 睡眠定时 30 分钟，
+  /// 计时沿用曲库页 _setSleep。
   ///
-  /// 两处修正：
-  /// 1) 外面套 `ValueListenableBuilder` —— 评分发生在曲库页，本页必须被通知重绘；
-  /// 2) 点击热区从 22×22 放大到 30×30（原来太小，手指经常点空，
-  ///    点空和「没反应」在体感上是一回事）。
-  Widget _starsInline(_Song s, PopTheme pt) {
+  /// 位置口径（§6）：`right:19.5 / top:32` 是 **22px 图标本身**的位置；
+  /// 外面套 40×40 热区（中心与图标中心重合）只扩命中率、不动图标。
+  /// 颜色用 pt.muted：安静的工具图标，不参与主色预算（§1）。
+  Widget _clock(PopTheme pt) {
+    return Positioned(
+      right: 19.5 - 9,
+      top: 32 - 9,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => widget.onSleep(30),
+        child: Container(
+          width: 40,
+          height: 40,
+          alignment: Alignment.center,
+          child: _assetIcon('clock', 22, pt.muted),
+        ),
+      ),
+    );
+  }
+
+  /// 星级行（左）+ 模式图标（右，右线 361）。两版共用；
+  /// [starDx] 是星级行的光学补偿（黑胶版 §6 要 -3，卡片版图上就是 32 不补）。
+  /// 🔴 模式必须读 `mode` 这个 ValueListenable（§13.1）——它和列表底栏是
+  ///    **同一份状态**，任一处切换另一处立刻跟着变。
+  Widget _starsAndMode(_Song s, PopTheme pt, {double starDx = 0}) {
     return ValueListenableBuilder<int>(
-      valueListenable: starsRev,
+      valueListenable: widget.starsRev,
       builder: (BuildContext c, int _, Widget? __) {
-        final int cur = stars[s.fileName] ?? 0;
-        return Row(
-          mainAxisSize: MainAxisSize.min,
-          children: List<Widget>.generate(5, (int k) {
-            return IconButton(
-              padding: EdgeInsets.zero,
-              constraints:
-                  const BoxConstraints.tightFor(width: 30, height: 30),
-              iconSize: 22,
-              icon: Icon(
-                k < cur ? Icons.star : Icons.star_border,
-                color: k < cur ? pt.accent : pt.starOff,
-              ),
-              onPressed: () => onRate(s, k + 1),
+        return ValueListenableBuilder<_PlayMode>(
+          valueListenable: widget.mode,
+          builder: (BuildContext c2, _PlayMode m, Widget? ___) {
+            final int cur = widget.stars[s.fileName] ?? 0;
+            return Row(
+              children: <Widget>[
+                Transform.translate(
+                  offset: Offset(starDx, 0),
+                  child: Row(
+                    children: List<Widget>.generate(5, (int k) {
+                      // 星 22px + 四周 4px 热区 → 视觉间距正好 8（§14.1），热区 30×30
+                      return GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => widget.onRate(s, k + 1),
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: _assetIcon(
+                            k < cur ? 'star_full' : 'star_empty',
+                            22,
+                            k < cur ? pt.accent : pt.starOff,
+                          ),
+                        ),
+                      );
+                    }),
+                  ),
+                ),
+                const Spacer(),
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: widget.onCycleMode,
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: _assetIcon(m.iconAsset, 22, pt.muted),
+                  ),
+                ),
+              ],
             );
-          }),
+          },
         );
       },
     );
   }
 
+  /// 进度条（§14.1）：高 3 / 底 #2E2A26 / 缓冲 #3A342D / 已走 #D4693C / 滑块 Ø12 #EDE6DA。
+  ///
+  /// 为什么不用 Slider：Slider 画不出「缓冲段」（效果图里 62% 那条），
+  /// 而缓冲是判断「后面还会不会卡」的唯一线索。三段矩形 + 一个圆拇指 +
+  /// 横拖/点按 seek，比魔改 SliderTheme 更短也更可控。
   Widget _progress(_Song s, PopTheme pt) {
+    final int total = s.durMs > 0 ? s.durMs : 1;
     return StreamBuilder<Duration>(
-      stream: player.positionStream,
+      stream: widget.player.positionStream,
+      builder: (BuildContext c1, AsyncSnapshot<Duration> ps) {
+        return StreamBuilder<Duration>(
+          stream: widget.player.bufferedPositionStream,
+          builder: (BuildContext c2, AsyncSnapshot<Duration> bs) {
+            final double fill =
+                _pct01((ps.data ?? Duration.zero).inMilliseconds, total);
+            final double buf =
+                _pct01((bs.data ?? Duration.zero).inMilliseconds, total);
+            return SizedBox(
+              height: 12,
+              child: LayoutBuilder(
+                builder: (BuildContext c3, BoxConstraints bc) {
+                  final double w = bc.maxWidth;
+                  void seek(double dx) {
+                    double t = dx / w;
+                    if (t < 0) t = 0;
+                    if (t > 1) t = 1;
+                    widget.player
+                        .seek(Duration(milliseconds: (t * total).round()));
+                  }
+
+                  return GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTapUp: (TapUpDetails d) => seek(d.localPosition.dx),
+                    onHorizontalDragUpdate: (DragUpdateDetails d) =>
+                        seek(d.localPosition.dx),
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: <Widget>[
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          top: 4.5,
+                          height: 3,
+                          child: ColoredBox(color: pt.line),
+                        ),
+                        Positioned(
+                          left: 0,
+                          top: 4.5,
+                          height: 3,
+                          width: w * buf,
+                          child: const ColoredBox(color: Color(0xFF3A342D)),
+                        ),
+                        Positioned(
+                          left: 0,
+                          top: 4.5,
+                          height: 3,
+                          width: w * fill,
+                          child: ColoredBox(color: pt.accent),
+                        ),
+                        Positioned(
+                          left: w * fill - 6,
+                          top: 0,
+                          child: Container(
+                            width: 12,
+                            height: 12,
+                            decoration: BoxDecoration(
+                              color: pt.text,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  /// 时间码：左=当前 / 右=总长，FT.num 14 / w300 / 等宽数字（播放时不能左右抖）。
+  Widget _times(_Song s, PopTheme pt) {
+    return StreamBuilder<Duration>(
+      stream: widget.player.positionStream,
       builder: (BuildContext c, AsyncSnapshot<Duration> snap) {
         final int cur = (snap.data ?? Duration.zero).inMilliseconds;
-        final int total = s.durMs > 0 ? s.durMs : 1;
-        double v = cur / total;
-        if (v < 0) v = 0;
-        if (v > 1) v = 1;
-        return Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 20),
-          child: Column(
-            children: <Widget>[
-              SliderTheme(
-                data: SliderThemeData(
-                  // N11：3dp 细轨 + 6dp 拇指 + 主文字色的拇指 —— 像一条刻度线。
-                  trackHeight: 3,
-                  thumbShape:
-                      const RoundSliderThumbShape(enabledThumbRadius: 6),
-                  activeTrackColor: pt.accent,
-                  inactiveTrackColor: pt.line,
-                  thumbColor: pt.text,
-                ),
-                child: Slider(
-                  value: v,
-                  onChanged: (double x) {
-                    player.seek(Duration(milliseconds: (x * total).round()));
-                  },
-                ),
-              ),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: <Widget>[
-                  Text(
-                    _mmss(cur),
-                    style: TextStyle(
-                        fontSize: TS.xs,
-                        color: pt.muted,
-                        fontFeatures: const <FontFeature>[
-                          FontFeature.tabularFigures()
-                        ]),
-                  ),
-                  Text(
-                    _mmss(total),
-                    style: TextStyle(
-                        fontSize: TS.xs,
-                        color: pt.muted,
-                        fontFeatures: const <FontFeature>[
-                          FontFeature.tabularFigures()
-                        ]),
-                  ),
-                ],
-              ),
-            ],
-          ),
+        return Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: <Widget>[
+            // §6：Manrope 自带 advance 边距 —— 左码 dx=-2.5 / 右码 dx=-4.2
+            Transform.translate(
+              offset: const Offset(-2.5, 0),
+              child: _timeText(_mmss(cur), pt),
+            ),
+            Transform.translate(
+              offset: const Offset(-4.2, 0),
+              child: _timeText(_mmss(s.durMs), pt),
+            ),
+          ],
         );
       },
     );
   }
 
-  /// 播放模式按钮：点一下换一档（顺序 → 随机 → 单曲 → 顺序）。
-  ///
-  /// N11 追加：原来只有「顺序 / 随机」两档，现在是三档。
-  /// 为什么不做成弹出菜单让人选：这个按钮一天点不了几次，但**每次点都是
-  /// 「换个听法」而不是「做一次配置」** —— 循环着点比开面板快，
-  /// 而且当前档位一直写在按钮上，不用记。
-  Widget _modeButton(PopTheme pt) {
-    return ValueListenableBuilder<_PlayMode>(
-      valueListenable: mode,
-      builder: (BuildContext c, _PlayMode m, Widget? _) {
-        final bool custom = m != _PlayMode.sequence;
-        return TextButton.icon(
-          style: TextButton.styleFrom(
-            minimumSize: const Size(0, 34),
-            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-          ),
-          icon: Icon(
-            m.icon,
-            size: 17,
-            // 赭石只点在图标上：非默认档位才亮，默认档位保持安静
-            color: custom ? pt.accent : pt.muted,
-          ),
-          label: Text(
-            m.label,
-            style: TextStyle(
-                fontSize: TS.xs,
-                letterSpacing: 1.4,
-                color: custom ? pt.text : pt.muted),
-          ),
-          onPressed: onCycleMode,
-        );
-      },
+  Widget _timeText(String txt, PopTheme pt) {
+    return Text(
+      txt,
+      style: TextStyle(
+        fontSize: TS.num,
+        fontFamily: FT.num,
+        fontWeight: FontWeight.w300,
+        height: 1.2,
+        letterSpacing: 0.3,
+        color: pt.muted,
+        fontFeatures: const <FontFeature>[FontFeature.tabularFigures()],
+      ),
     );
   }
 
-  /// 控件区：⏮ / 大播放键 68px / ⏭ —— 位于屏幕下半部（拇指区）。
-  /// N11：去掉描边与硬投影，只留一个赭石实心圆 —— 全页唯一的「实物」。
+  /// 控件区（两版同一套）：上一首 64 / 主键 68 圆 #D4693C / 下一首 64，间距 34。
+  /// 上/下首是次要操作（§7：80% 不透明度）；主键是全页唯一的赭石实心圆。
   Widget _controls(PopTheme pt) {
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: <Widget>[
-        IconButton(
-          iconSize: 32,
-          icon: Icon(Icons.skip_previous, color: pt.text),
-          tooltip: '上一首',
-          onPressed: onPrev,
-        ),
-        const SizedBox(width: 36),
+        _skipBtn('prev', widget.onPrev, pt),
+        const SizedBox(width: 34),
         StreamBuilder<PlayerState>(
-          stream: player.playerStateStream,
+          stream: widget.player.playerStateStream,
           builder: (BuildContext c, AsyncSnapshot<PlayerState> snap) {
             final bool playing = snap.data?.playing ?? false;
             return GestureDetector(
+              behavior: HitTestBehavior.opaque,
               onTap: () {
                 if (playing) {
-                  player.pause();
+                  widget.player.pause();
                 } else {
-                  player.play();
+                  widget.player.play();
                 }
               },
               child: Container(
@@ -2755,78 +2929,766 @@ class _NowPlayingPage extends StatelessWidget {
                 child: Icon(
                   playing ? Icons.pause : Icons.play_arrow,
                   size: 36,
+                  // 「挖空」成底色 —— 印刷感，不是系统感（沿袭 N10）
                   color: pt.ink,
                 ),
               ),
             );
           },
         ),
-        const SizedBox(width: 36),
-        IconButton(
-          iconSize: 32,
-          icon: Icon(Icons.skip_next, color: pt.text),
-          tooltip: '下一首',
-          onPressed: onNext,
-        ),
+        const SizedBox(width: 34),
+        _skipBtn('next', widget.onNext, pt),
       ],
     );
   }
 
-  void _sleepSheet(BuildContext context, PopTheme pt) {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: pt.panel,
-      builder: (BuildContext c) {
-        return SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
-                child: Text('多久以后停止播放',
-                    style: TextStyle(fontSize: TS.xs, color: pt.muted)),
-              ),
-              for (final int m in const <int>[15, 30, 60])
-                ListTile(
-                  title: Text('$m 分钟后',
-                      style: TextStyle(fontSize: TS.base, color: pt.text)),
-                  onTap: () {
-                    Navigator.pop(c);
-                    onSleep(m);
-                  },
-                ),
-            ],
+  Widget _skipBtn(String name, VoidCallback onTap, PopTheme pt) {
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: SizedBox(
+        width: 64,
+        height: 64,
+        child: Center(
+          child: Opacity(
+            opacity: 0.8, // §7：切歌是次要操作，80% 不透明度
+            child: _assetIcon(name, 34, pt.text),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// N11.4：封面旋转（**只转封面层**，黑胶版用）。
+///
+/// 为什么只转封面、不转整张照片：`assets/vinyl_ref.webp` 是整幅照片、
+/// 里面**自带唱臂**（还有盘边阴影）。整图一转唱臂也跟着转 —— 那不真实：
+/// 真实情况是唱片转、唱臂不动。封面是唱片的视觉主体，它转用户就能读出「在转」；
+/// 照片底图静止，正好保住唱臂。
+///
+/// 转速 6~8s/圈，取 7s。**不要照搬 33⅓ 转**（1.8s/圈）——肉眼看着像故障。
+/// 暂停/停止 = `stop()` 停在当前角位；再播 = `repeat()` 从该角位继续
+/// （AnimationController.repeat 的模拟从 `_value` 起算、到顶回绕），
+/// 所以「暂停不弹回」是天然成立的，不用另记角度。
+class _SpinCover extends StatefulWidget {
+  const _SpinCover({required this.playing, required this.child});
+
+  final bool playing;
+  final Widget child;
+
+  @override
+  State<_SpinCover> createState() => _SpinCoverState();
+}
+
+class _SpinCoverState extends State<_SpinCover>
+    with SingleTickerProviderStateMixin, AutomaticKeepAliveClientMixin {
+  late final AnimationController _spin = AnimationController(
+    vsync: this,
+    duration: const Duration(seconds: 7),
+  );
+
+  // PageView 切走时会把本页的子树整个卸载（cacheExtent=0）——
+  // 不保活的话切回来封面会从 0° 重新起转，出现一次明显的「跳角」。
+  // 角度是连续状态，必须跟着状态走，不能跟着元素生命周期走。
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  void initState() {
+    super.initState();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(_SpinCover old) {
+    super.didUpdateWidget(old);
+    if (old.playing != widget.playing) _sync();
+  }
+
+  @override
+  void dispose() {
+    _spin.dispose();
+    super.dispose();
+  }
+
+  void _sync() {
+    if (widget.playing) {
+      _spin.repeat(); // 切歌不断：repeat 只看 playing，不挂钩 currentIndex
+    } else {
+      _spin.stop(); // 停在当前角位，不弹回
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context); // keep-alive 协议要求
+    return AnimatedBuilder(
+      animation: _spin,
+      builder: (BuildContext c, Widget? _) {
+        return Transform.rotate(
+          angle: _spin.value * 2 * math.pi,
+          child: widget.child,
         );
       },
     );
   }
 }
 
-/// 静态黑胶唱片（同心圆沟槽 + 琥珀标签 + 中心孔）。
-/// **不转** —— 零动画零重绘，符合战略层「省电」。
-class _VinylPainter extends CustomPainter {
-  const _VinylPainter({required this.pt});
+/// N11.4：进度百分比 0..1。
+/// 不用 `num.clamp` —— 它的静态返回类型是 num，赋给 double 要强转；
+/// 两条 if 截断写法更直白，也让「总长为 0」这种边界一眼可见。
+double _pct01(int ms, int total) {
+  if (total <= 0 || ms <= 0) return 0.0;
+  final double v = ms / total;
+  return v > 1 ? 1.0 : v;
+}
 
-  final PopTheme pt;
+/// N11.4：统一图标入口（曲库页 _ic 的同源版本，提到顶层给播放页/底栏共用）。
+/// 素材是 96×96 透明底纯白 PNG，靠 srcIn 染色 —— 零新依赖、形状一比一（§7）。
+Widget _assetIcon(String name, double size, Color color) {
+  return Image.asset(
+    'assets/icons/$name.png',
+    width: size,
+    height: size,
+    color: color,
+    colorBlendMode: BlendMode.srcIn,
+    filterQuality: FilterQuality.high,
+    gaplessPlayback: true,
+  );
+}
+
+// ============================================================================
+//  N11.4：列表页底栏「转盘播放条」（§8.2 视觉定稿 + §12 手势定稿）
+//
+//  形状来源 `_交付/_播放页还原/dock_play.html`（A/B/C 三方案对比胜出的 B）：
+//  容器 393×120 贴屏幕底（顶部 y=731）；**腰封本体从 y=791 起**（=黑胶圆心高度），
+//  顶边 1px #232120 在唱片两侧做 R18 凹弧 —— 唱片看起来嵌进栏里。
+//  「无圆角无投影」（§12.2）指的是腰封不是圆角卡片、不打投影；凹弧是轮廓的一部分。
+//
+//  三块热区（§12，与 hit_zones.html 标注一致，互不重叠）：
+//   1 唱针：包围盒 (206,-6)+100×110（屏幕 y 726..836），与盘面重叠处**唱针优先**
+//   2 唱片：圆心 (196.5,60) Ø120 —— 左划下一首 / 右划上一首（§12.1 条 2）/
+//     长按取盘（§12.1 条 4）/ 单击进播放页
+//   3 其余：单击进播放页；模式图标（44×44）从「跳页」里排除（§12.1 条 5）
+//  手势优先级（§12）：长按 > 横向滑动 12dp > 单击。
+//
+//  ⚠️ 实现取舍（真机走查时重点核对）：
+//   · 长按/滑动阈值走 Flutter 手势竞技场默认值（长按≈500ms、滑动≈18dp），
+//     规范写的是 400ms / 12dp —— 差值不影响识别率，要精确再换单独 Timer+Listener。
+//   · 切歌飞出/飞入（§12.1 的 280ms 甩出 + 320ms 共享元素）**未做**：
+//     TODO(N11.4)：唱片沿划出方向甩出 1.2 屏宽 + 新封面从列表对应行飞入。
+//     当前是「静态 + 直接切换」；接口已留在 _onDragEnd，等版面走查过了再补。
+//   · 取盘飞出是**已实现**的（260ms AnimatedSlide）——「松手即丢弃」是硬需求。
+// ============================================================================
+class _DockBar extends StatefulWidget {
+  const _DockBar({
+    required this.song,
+    required this.playing,
+    required this.mode,
+    required this.coverIndex,
+    required this.onTogglePlay,
+    required this.onNext,
+    required this.onPrev,
+    required this.onOpenPage,
+    required this.onCycleMode,
+    required this.onEject,
+  });
+
+  /// null = 空转盘态（§12.1）：托盘 + 「未选择歌曲」，唱臂垂放，模式图标隐藏
+  final _Song? song;
+  final bool playing;
+  final ValueListenable<_PlayMode> mode;
+  final Map<String, String> coverIndex;
+  final VoidCallback onTogglePlay;
+  final VoidCallback onNext;
+  final VoidCallback onPrev;
+  final VoidCallback onOpenPage;
+  final VoidCallback onCycleMode;
+  final VoidCallback onEject;
 
   @override
-  void paint(Canvas canvas, Size size) {
-    final double r = size.width / 2;
-    final Offset c = Offset(r, r);
+  State<_DockBar> createState() => _DockBarState();
+}
 
-    canvas.drawCircle(c, r, Paint()..color = const Color(0xFF1A1512));
-    final Paint groove = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1
-      ..color = pt.line.withOpacity(0.55);
-    for (double rr = r * 0.40; rr < r * 0.95; rr += 4) {
-      canvas.drawCircle(c, rr, groove);
-    }
-    canvas.drawCircle(c, r * 0.34, Paint()..color = pt.accent);
-    canvas.drawCircle(c, r * 0.05, Paint()..color = pt.ink);
+class _DockBarState extends State<_DockBar>
+    with SingleTickerProviderStateMixin {
+  // ---- 唱针首次进入轻摆（§12.1 条 6）：暗示「这里可以点」 ----
+  late final AnimationController _wiggleCtl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 900),
+  );
+  bool _wiggled = false;
+
+  // ---- 取盘（§12.1 条 4）：长按跟手 → 松手就近飞出 → 空转盘 ----
+  bool _lifted = false;
+  Offset _drag = Offset.zero;
+  bool _flying = false;
+  Offset _fly = Offset.zero; // AnimatedSlide 单位 = 子件尺寸(120) 的倍数
+
+  // ---- 唱针拨动（§12：拖到盘面=播放、拖离=暂停）----
+  bool _armDrag = false;
+  bool _armDragOnDisc = false;
+  Offset _dragStart = Offset.zero;
+
+  // 局部坐标（393×120 容器；屏幕 y = 局部 y + 731）
+  static const double _discLeft = 136.5; // 圆心 196.5 − 60
+  static const double _discTop = 0; // 圆心 y=60，盘底与屏底齐平
+  static const double _discSize = 120;
+  static const Offset _discCenter = Offset(196.5, 60);
+  static const double _discR = 60;
+  static const Rect _armZone =
+      Rect.fromLTRB(206, -6, 306, 104); // §12 唱针包围盒 ≈100×110
+  static const Rect _modeZone =
+      Rect.fromLTRB(337, 68, 381, 112); // 模式键 44×44（right:12 bottom:8）
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.song != null) _startWiggle();
   }
 
   @override
-  bool shouldRepaint(covariant _VinylPainter old) => old.pt != pt;
+  void didUpdateWidget(_DockBar old) {
+    super.didUpdateWidget(old);
+    // 「首次进入」= 第一次有唱片可显示（空转盘点歌回来也摆一次，当复位暗示）
+    if (old.song == null && widget.song != null && !_wiggled) {
+      _startWiggle();
+    }
+  }
+
+  @override
+  void dispose() {
+    _wiggleCtl.dispose();
+    super.dispose();
+  }
+
+  void _startWiggle() {
+    _wiggled = true;
+    // 一个来回就够（sin 映射 0→+3°→0）；摆多了像故障不像提示
+    _wiggleCtl.forward(from: 0);
+  }
+
+  // ---- 手势：判定优先级 长按 > 横划 > 单击（§12）----
+  // 全部走**同一个** GestureDetector，命中归属在回调里按坐标分派 ——
+  // 拆成几个叠放的 Detector 会让手势竞技场互相吞事件（§12 风险 2/4 就是这类坑）。
+
+  void _onTapUp(TapUpDetails d) {
+    if (widget.song == null) return; // 空态点任意处不跳页（§12）
+    if (_armZone.contains(d.localPosition)) {
+      widget.onTogglePlay();
+      return;
+    }
+    if (_modeZone.contains(d.localPosition)) {
+      widget.onCycleMode(); // 模式图标**不**跳页（§12.1 条 5）
+      return;
+    }
+    widget.onOpenPage();
+  }
+
+  void _onDragStart(DragStartDetails d) {
+    _dragStart = d.localPosition;
+    _armDrag = _armZone.contains(d.localPosition);
+    // 先按「起点在不在盘上」初始化，后续 _onDragUpdate 会跟着手指改
+    // —— 不清的话会拿上一次拖动的残留值做判断。
+    _armDragOnDisc = _inDisc(d.localPosition);
+  }
+
+  void _onDragUpdate(DragUpdateDetails d) {
+    if (_armDrag) _armDragOnDisc = _inDisc(d.localPosition);
+  }
+
+  void _onDragEnd(DragEndDetails d) {
+    if (_armDrag) {
+      // 唱针拨动：松手点落在盘面上 = 播放，拖离盘面 = 暂停（§12）
+      if (_armDragOnDisc != widget.playing) widget.onTogglePlay();
+      _armDrag = false;
+      return;
+    }
+    if (widget.song == null) return;
+    if (!_inDisc(_dragStart)) return; // 只有唱片区的横划才算切歌
+    // 左划 = 下一首，右划 = 上一首（§12.1 条 2，与主流统一）
+    final double vx = d.velocity.pixelsPerSecond.dx;
+    if (vx.abs() < 1) return;
+    if (vx < 0) {
+      widget.onNext();
+    } else {
+      widget.onPrev();
+    }
+    // TODO(N11.4)：§12.1 切歌飞出/飞入动画（280ms 甩出 + 320ms 从列表行飞入）。
+  }
+
+  bool _inDisc(Offset p) => (p - _discCenter).distance <= _discR;
+
+  void _onLongPressStart(LongPressStartDetails d) {
+    if (widget.song == null) return;
+    // 「与盘面重叠处唱针优先」（§12）：压在臂身包围盒上的长按不许取盘，
+    // 否则想拨唱针的人会把唱片掏走。取盘只属于盘面裸露区。
+    if (!_inDisc(d.localPosition) || _armZone.contains(d.localPosition)) return;
+    setState(() {
+      _lifted = true;
+      _drag = Offset.zero;
+    });
+    // 「取出跟手**并暂停**」（§12）——被取出的唱片不该继续响
+    if (widget.playing) widget.onTogglePlay();
+  }
+
+  void _onLongPressMoveUpdate(LongPressMoveUpdateDetails d) {
+    if (!_lifted) return;
+    setState(() {
+      _drag = d.localOffsetFromOrigin;
+    });
+  }
+
+  Future<void> _onLongPressEnd(LongPressEndDetails d) async {
+    if (!_lifted) return;
+    // 松手即丢弃（§12.1 条 4）：朝最近的屏幕边缘飞出 260ms，然后进空转盘
+    final Offset pos = _discCenter + _drag;
+    final double dl = pos.dx;
+    final double dr = 393 - pos.dx;
+    final double dt = pos.dy;
+    final double db = 120 - pos.dy;
+    // 「1.2 倍屏宽」换算成 AnimatedSlide 的单位（子件 120 宽）
+    const double kFly = 1.2 * 393 / 120;
+    Offset fly;
+    if (dl <= dr && dl <= dt && dl <= db) {
+      fly = const Offset(-kFly, 0);
+    } else if (dr <= dt && dr <= db) {
+      fly = const Offset(kFly, 0);
+    } else if (dt <= db) {
+      fly = const Offset(0, -kFly);
+    } else {
+      fly = const Offset(0, kFly);
+    }
+    setState(() {
+      _flying = true;
+      _fly = fly;
+    });
+    await Future<void>.delayed(const Duration(milliseconds: 260));
+    if (!mounted) return;
+    widget.onEject();
+    setState(() {
+      // _flying 先落 false 再清位移：AnimatedSlide 的 duration 取当下值，
+      // 这样回位是瞬时的，不会看见盘再从屏幕外「飞回来」。
+      _flying = false;
+      _fly = Offset.zero;
+      _lifted = false;
+      _drag = Offset.zero;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final PopTheme pt = PopThemeScope.of(context);
+    final _Song? song = widget.song;
+    return SizedBox(
+      height: 120,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: <Widget>[
+          // 腰封本体（顶边 y=60，带唱片凹弧）
+          Positioned.fill(child: CustomPaint(painter: _DockBgPainter())),
+          // 黑胶 / 空托盘（取盘时跟手 + 飞出）
+          Positioned(
+            left: _discLeft,
+            top: _discTop,
+            width: _discSize,
+            height: _discSize,
+            child: AnimatedSlide(
+              duration:
+                  _flying ? const Duration(milliseconds: 260) : Duration.zero,
+              offset: _fly,
+              child: Transform.translate(
+                // 取盘上浮 8dp（§12）+ 跟手位移 —— 两者叠加，不是一个替代另一个
+                offset: _lifted ? _drag + const Offset(0, -8) : Offset.zero,
+                child: Transform.scale(
+                  // 取盘放大 1.04（§12「长按 → 拖拽」）
+                  scale: _lifted ? 1.04 : 1.0,
+                  child: song == null ? _tray() : _disc(song),
+                ),
+              ),
+            ),
+          ),
+          // 唱臂（姿态随 playing；首次进入轻摆）
+          Positioned.fill(
+            child: AnimatedBuilder(
+              animation: _wiggleCtl,
+              builder: (BuildContext c, Widget? _) {
+                return Transform.rotate(
+                  angle: math.sin(_wiggleCtl.value * math.pi) * 0.05,
+                  origin: const Offset(258, 8), // 底座轴心
+                  child: CustomPaint(
+                    painter:
+                        _ArmPainter(playing: widget.playing && song != null),
+                  ),
+                );
+              },
+            ),
+          ),
+          // 左侧曲名/歌手（文字区右边界 x=120；空态换文案）
+          Positioned(
+            left: 20,
+            bottom: 12,
+            width: 100,
+            child: _textBlock(song, pt),
+          ),
+          // 模式图标（right:12 bottom:8，44×44 热区；空态隐藏 —— §12）
+          if (song != null)
+            Positioned(
+              right: 12,
+              bottom: 8,
+              width: 44,
+              height: 44,
+              child: ValueListenableBuilder<_PlayMode>(
+                valueListenable: widget.mode,
+                builder: (BuildContext c, _PlayMode m, Widget? _) {
+                  return Center(child: _assetIcon(m.iconAsset, 20, pt.muted));
+                },
+              ),
+            ),
+          // 手势层（命中分派见 _onTapUp）
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTapUp: _onTapUp,
+              onHorizontalDragStart: _onDragStart,
+              onHorizontalDragUpdate: _onDragUpdate,
+              onHorizontalDragEnd: _onDragEnd,
+              onLongPressStart: _onLongPressStart,
+              onLongPressMoveUpdate: _onLongPressMoveUpdate,
+              onLongPressEnd: _onLongPressEnd,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 唱片：深色渐变盘面 + 同心细纹 + 中心封面 Ø54 + 中心孔 Ø6（dock_play.html 同款）。
+  Widget _disc(_Song s) {
+    return DecoratedBox(
+      // 1px 亮边由 painter 画；这里只补 CSS 的 0 2px 10px 投影（§8.2「1px 亮边 + 投影」）。
+      // 这是**唱片自己**的贴地影，不是 §9 禁的「卡片投影」——A/B/C 对比里它是层次来源之一。
+      decoration: const BoxDecoration(
+        shape: BoxShape.circle,
+        boxShadow: <BoxShadow>[
+          BoxShadow(
+            color: Color(0x8C000000),
+            blurRadius: 10,
+            offset: Offset(0, 2),
+          ),
+        ],
+      ),
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: <Widget>[
+          Positioned.fill(child: CustomPaint(painter: _VinylDiscPainter())),
+          Positioned(
+            left: 33,
+            top: 33,
+            width: 54,
+            height: 54,
+            child: ClipOval(child: _dockCover(s)),
+          ),
+          // 中心孔 Ø6：暗底 + 1px 亮环（无标签环，封面直接盖过盘心 —— §12.2）
+          Positioned(
+            left: 57,
+            top: 57,
+            width: 6,
+            height: 6,
+            child: Container(
+              decoration: const BoxDecoration(
+                color: Color(0xFF080808),
+                shape: BoxShape.circle,
+                border: Border.fromBorderSide(
+                  BorderSide(color: Color(0x38EDE6DA), width: 1),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 空托盘（§12.2）：#141210→#1A1714 内凹渐变 + 1px rgba(237,230,218,0.14) 边。
+  /// 亮度只比腰封高一档，避免「有盘/无盘」切换时闪一下。
+  Widget _tray() {
+    return CustomPaint(painter: _TrayPainter());
+  }
+
+  /// 左侧文字：文字区右边界 x=120（超出省略号）。
+  /// 「右对齐到 x=120 区域」指的是**区域**右边界；B 效果图里字是左对齐排进这块的
+  /// （实测「恋人」左沿 x≈21），所以这里也左对齐 + 截断。
+  Widget _textBlock(_Song? s, PopTheme pt) {
+    final String title = s == null ? '未选择歌曲' : s.title;
+    final String sub = s == null
+        ? '从列表选一首'
+        : (s.artist.isEmpty ? '未知歌手' : s.artist);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text(
+          title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: TS.base,
+            fontFamily: FT.serif,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.6,
+            height: 1.25,
+            color: pt.text,
+          ),
+        ),
+        const SizedBox(height: 3),
+        Text(
+          sub,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: TS.xs,
+            letterSpacing: 0.3,
+            height: 1.2,
+            color: pt.muted,
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 封面 Ø54：随包封面 → MediaStore 内嵌封面 → 生成色块兜底。
+  Widget _dockCover(_Song s) {
+    final String? asset = coverAssetOf(s, widget.coverIndex);
+    if (asset != null) {
+      return Image.asset(
+        asset,
+        width: 54,
+        height: 54,
+        fit: BoxFit.cover,
+        errorBuilder: (BuildContext c, Object e, StackTrace? st) =>
+            _dockCoverFallback(s),
+      );
+    }
+    return QueryArtworkWidget(
+      id: s.id,
+      type: ArtworkType.AUDIO,
+      artworkFit: BoxFit.cover,
+      artworkWidth: 54,
+      artworkHeight: 54,
+      size: 160,
+      quality: 80,
+      keepOldArtwork: true,
+      nullArtworkWidget: _dockCoverFallback(s),
+    );
+  }
+
+  Widget _dockCoverFallback(_Song s) {
+    return Container(
+      color: _coverColor(s),
+      alignment: Alignment.center,
+      child: Text(
+        _firstChar(s.title),
+        style: const TextStyle(
+          fontSize: 18,
+          fontWeight: FontWeight.w500,
+          color: Color(0xFFE0D6C6),
+        ),
+      ),
+    );
+  }
+}
+
+/// 腰封本体：顶边 y=60 + 唱片两侧 R18 凹弧（dock_play.html 的 dockbg 路径原样搬）。
+/// 凹弧让 1px 分界线绕着唱片走，唱片看起来「嵌」进栏里 —— 这是 B 方案的识别点。
+class _DockBgPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Path p = Path()
+      ..moveTo(0, 60)
+      ..lineTo(120.61, 60)
+      ..arcToPoint(const Offset(138.12, 73.85),
+          radius: const Radius.circular(18), clockwise: true)
+      ..lineTo(254.88, 73.85)
+      ..arcToPoint(const Offset(272.39, 60),
+          radius: const Radius.circular(18), clockwise: true)
+      ..lineTo(393, 60)
+      ..lineTo(393, 120)
+      ..lineTo(0, 120)
+      ..close();
+    canvas.drawPath(p, Paint()..color = const Color(0xFF141210));
+    canvas.drawPath(
+      p,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1
+        ..color = const Color(0xFF232120),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _DockBgPainter oldDelegate) => false;
+}
+
+/// 唱片盘面：CSS 同款三段径向渐变 + 2.5px 间距同心细纹 + 1px 亮边。
+/// **不额外打光**（§12.2：C 方案的高光环被否）——层次靠「更深的栏 + 1px 亮边」。
+class _VinylDiscPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Offset c = Offset(size.width / 2, size.height / 2);
+    const double r = 60;
+    final Rect rect = Rect.fromCircle(center: c, radius: r);
+    canvas.drawCircle(
+      c,
+      r,
+      Paint()
+        ..shader = const RadialGradient(
+          colors: <Color>[
+            Color(0xFF202020),
+            Color(0xFF101010),
+            Color(0xFF050505),
+          ],
+          stops: <double>[0.0, 0.62, 1.0],
+        ).createShader(rect),
+    );
+    // 同心细纹：CSS repeating-radial-gradient 每 2.5px 一根 1px 的 3% 白线。
+    // 从 r=27 起画 —— 里面会被 Ø54 封面盖住，画了也白画（省电是战略层）。
+    final Paint groove = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1
+      ..color = const Color(0x08FFFFFF);
+    for (double rr = 27; rr < r - 1; rr += 2.5) {
+      canvas.drawCircle(c, rr, groove);
+    }
+    // 1px 亮边：inset 0 0 0 1px rgba(237,230,218,0.12)
+    canvas.drawCircle(
+      c,
+      r - 0.5,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1
+        ..color = const Color(0x1FEDE6DA),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _VinylDiscPainter oldDelegate) => false;
+}
+
+/// 空托盘：§12.2 的 #141210→#1A1714 内凹渐变 + 1px rgba(237,230,218,0.14)。
+class _TrayPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Offset c = Offset(size.width / 2, size.height / 2);
+    const double r = 60;
+    final Rect rect = Rect.fromCircle(center: c, radius: r);
+    canvas.drawCircle(
+      c,
+      r,
+      Paint()
+        ..shader = const RadialGradient(
+          colors: <Color>[Color(0xFF141210), Color(0xFF1A1714)],
+          stops: <double>[0.0, 1.0],
+        ).createShader(rect),
+    );
+    canvas.drawCircle(
+      c,
+      r - 0.5,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1
+        ..color = const Color(0x24EDE6DA),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _TrayPainter oldDelegate) => false;
+}
+
+/// 唱臂（§12）：底座 Ø19 + 轴心 Ø3.8 + 两段折臂（暗边 3.6 / 管身 2.2 / 高光 0.9）
+/// + 唱头 15×7.5 垂直于臂末段。两种姿态、形状一致：
+///
+///   播放态 = 针尖落盘面 0.73R、60° 方向（§12）：
+///     (196.5+43.8·cos60°, 60+43.8·sin60°) = (218.4, 97.9)，折点 (235.6, 78.3)
+///     —— 与 make_dock5.py 定稿三点一致（折点屏幕 y=809 即局部 78）。
+///   暂停态 = 整臂绕底座**刚体旋转**到底座→针尖垂直向下（§12「保留折角、
+///     不要掰直」）：旋转角 = 90° − atan2(89.9,−39.6) ≈ −23.72°，
+///     三点同角旋转后折点 (265.8,81.4)、针尖 (258,106.2) —— 折角还在。
+class _ArmPainter extends CustomPainter {
+  const _ArmPainter({required this.playing});
+
+  final bool playing;
+
+  // 播放态三点（dock 局部坐标）
+  static const Offset _base = Offset(258, 8);
+  static const Offset _elbowPlay = Offset(235.6, 78.3);
+  static const Offset _tipPlay = Offset(218.4, 97.9);
+  // 暂停态 = 上面三点绕 _base 刚体旋转 −23.72° 的结果
+  static const Offset _elbowPause = Offset(265.8, 81.4);
+  static const Offset _tipPause = Offset(258, 106.2);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Offset elbow = playing ? _elbowPlay : _elbowPause;
+    final Offset tip = playing ? _tipPlay : _tipPause;
+
+    // 三层同路径：暗边 → 管身 → 高光（高光整条平移 (-0.7,-0.7)，CSS 同款）
+    final Path arm = Path()
+      ..moveTo(_base.dx, _base.dy)
+      ..lineTo(elbow.dx, elbow.dy)
+      ..lineTo(tip.dx, tip.dy);
+    canvas.drawPath(
+      arm,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3.6
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..color = const Color(0xD94A443C), // #4A443C @ .85
+    );
+    canvas.drawPath(
+      arm,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.2
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..color = const Color(0xFFDCD6CC),
+    );
+    canvas.save();
+    canvas.translate(-0.7, -0.7);
+    canvas.drawPath(
+      arm,
+      Paint()
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 0.9
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..color = const Color(0x80FFFFFF), // 白 @ .5
+    );
+    canvas.restore();
+
+    // 底座 Ø19 + 轴心 Ø3.8
+    canvas.drawCircle(_base, 9.5, Paint()..color = const Color(0xF5F2ECE2));
+    canvas.drawCircle(_base, 1.9, Paint()..color = const Color(0x80131110));
+
+    // 唱头 15×7.5 白色圆角，垂直于臂末段（绕针尖转「末段角 + 90°」）
+    final double seg = math.atan2(tip.dy - elbow.dy, tip.dx - elbow.dx);
+    canvas.save();
+    canvas.translate(tip.dx, tip.dy);
+    canvas.rotate(seg + math.pi / 2);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        const Rect.fromLTWH(-7.5, -3.75, 15, 7.5),
+        const Radius.circular(3.5),
+      ),
+      Paint()..color = const Color(0xFFF2ECE2),
+    );
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _ArmPainter oldDelegate) =>
+      oldDelegate.playing != playing;
 }
