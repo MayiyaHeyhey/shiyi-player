@@ -110,6 +110,8 @@ flutter:
   #         打包含只是装个新 APK（+9.9MB），且不碰零联网底线。
   assets:
     - assets/covers/
+    # N11.4：播放页黑胶盘面实拍素材（⚠️ 当前为他人作品，仅限效果图；商用前须换自有素材）
+    - assets/vinyl_ref.webp
     # N11.4：图标素材。全部 96×96 透明底纯白 PNG（4x），运行时用
     #   Image.asset(color:…, colorBlendMode: BlendMode.srcIn) 染色。
     #   为什么不用 Icons.*：Material 自带的是实心套系，做不出设计定稿的
