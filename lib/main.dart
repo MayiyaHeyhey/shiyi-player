@@ -106,7 +106,23 @@ import 'package:on_audio_query/on_audio_query.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // 版本号（和 pubspec 的 version 保持一致，方便截图验收时确认装的是哪一版）
-String kBuild = 'v0.11.4 · N11.4';
+String kBuild = 'v0.11.5 · N11.5';
+
+/// N11.5：播放页封面的压暗矩阵 —— 设计稿 `.cover img` 三条 CSS filter 的合并。
+/// brightness .62 → saturate .80 → contrast 1.06（顺序不可换：对比度必须最后作用）。
+/// 直接写成 20 个数，省三层嵌套 ColorFiltered（每层都要一次全图采样）。
+const List<double> kCoverGrade = <double>[
+  0.5539, 0.0940, 0.0095, 0, -7.65, // R
+  0.0280, 0.6197, 0.0095, 0, -7.65, // G
+  0.0280, 0.0940, 0.5352, 0, -7.65, // B
+  0, 0, 0, 1, 0, // A
+];
+
+/// N11.5：列表底部诊断串的开关。
+/// 十一 2026-12-10 明确「删掉这段文本」—— 它把列表截出一条黑带（第 4 条反馈）。
+/// 但扫描统计是排障唯一的取证口（N6 踩过「零值即消失 = 像功能没做出来」），
+/// 所以只关显示、不删计算：复看时把这里改 true，一行就回来。
+const bool kShowDiag = false;
 
 // ===== 主题系统 =====
 // N11「唱片内页」：把界面当成一张印出来的唱片说明书 —— 字是主角，装饰归零。
@@ -1525,11 +1541,25 @@ class _LibraryPageState extends State<LibraryPage> {
                 // N11.4：**去掉整块横向内边距**，下放到每一行 ——
                 //      否则「正在播放」的底色只能在 20 内边距里缩着，拉不通栏。
                 //      现在行内 padding 20、底色出血到屏幕两边（唱片封套的腰封逻辑）。
-                child: _body(),
+                //
+                // N11.5：**底栏改成这里的浮层**（原来它是 Column 的最后一个孩子，
+                //      占掉 120 高，把列表硬截在它上方 = 一条黑带）。
+                //      现在列表铺满到真屏幕底、行从唱片底下穿过去；
+                //      腰封 y≥60 那段仍然盖住行（那是「腰封」的本意），
+                //      y<60 的透明带能看到行 —— 十一 12-10 第 4 条要的就是这个。
+                child: Stack(
+                  children: <Widget>[
+                    Positioned.fill(child: _body()),
+                    if (_stage == 'ready')
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: _dockBar(),
+                      ),
+                  ],
+                ),
               ),
-              // N11.4：底部转盘播放条（§8.2/§12）—— 曲库就绪就常驻，
-              // 没在播时显示「空转盘」（§12.1），不再走「没歌就整条消失」的老逻辑。
-              if (_stage == 'ready') _dockBar(),
             ],
           ),
         ),
@@ -1775,7 +1805,9 @@ class _LibraryPageState extends State<LibraryPage> {
     return Column(
       children: <Widget>[
         Expanded(child: _songList()),
-        _diagnosticsLine(),
+        // N11.5：诊断串默认不显示（`kShowDiag`）—— 它把列表截出一条黑带，
+        // 十一 12-10 第 3 条点名删掉。统计数据仍照常算，只是不占版面。
+        if (kShowDiag) _diagnosticsLine(),
       ],
     );
   }
@@ -1897,7 +1929,9 @@ class _LibraryPageState extends State<LibraryPage> {
     return ListView.builder(
       // N11：**去掉分隔线**。每行自带 12px 上下内边距呼吸，
       // 满屏横线是最典型的「无意义火花线」——装饰必须强化品牌，否则不加。
-      padding: const EdgeInsets.only(bottom: 8),
+      // N11.5：底部留白 8 → 128（底栏 120 + 8）。底栏已改为浮层，末行必须能
+      //        完全滚出腰封 —— 否则滚到底的歌永远差最后一行看不见。
+      padding: const EdgeInsets.only(bottom: 128),
       itemCount: vis.length,
       itemBuilder: (BuildContext c, int i) {
         final _Song m = vis[i];
@@ -2182,8 +2216,9 @@ class _LibraryPageState extends State<LibraryPage> {
 //  版本 B「卡片版」= 播放页_N11.4_终稿.png（坐标按图像素量取）：
 //    模糊封面铺底 + 方形封面 329 圆角 20 顶 88 + 左对齐曲名 + 同一套底部控件。
 //
-//  切换：PageView 左右划（跟手）；偏好存 SharedPreferencesAsync['playViewVersion']，
-//  默认 0=黑胶版。**两版共用同一套播放状态**（同一个 player/回调），切版本不停歌。
+//  切换：自绘左右划（阈值 24dp、越过后 1:1 跟手、轻微视差）；
+//  偏好存 SharedPreferencesAsync['playViewVersion']，默认 0=黑胶版。
+//  **两版共用同一套播放状态**（同一个 player/回调），切版本不停歌。
 //
 //  🔴 本页三条硬纪律（不要回退）：
 //   1) **不设返回控件**（§13.2）——顶栏整条删除，返回只靠系统返回键/侧滑。
@@ -2237,14 +2272,27 @@ class _NowPlayingPage extends StatefulWidget {
   State<_NowPlayingPage> createState() => _NowPlayingPageState();
 }
 
-class _NowPlayingPageState extends State<_NowPlayingPage> {
+class _NowPlayingPageState extends State<_NowPlayingPage>
+    with SingleTickerProviderStateMixin {
   /// 双版本偏好：0 = 黑胶版（默认）/ 1 = 卡片版。
   /// 键名写死是因为它会进用户手机的持久化层 —— 换名 = 老用户的选择静默丢失。
   static const String _kPlayViewKey = 'playViewVersion';
 
   int _ver = 0;
-  PageController? _pc;
-  bool _ready = false; // 偏好读完才搭 PageView，避免「先跳到 0 再跳回 1」的闪跳
+  bool _ready = false; // 偏好读完才搭切换层，避免「先 0 再跳 1」的闪跳
+
+  /// 版本切换进度：0 = 黑胶版（A）/ 1 = 卡片版（B）。
+  ///
+  /// 为什么不用 PageView：它的激活阈值锁死在手势 slop（≈18dp），需求要 **24dp**；
+  /// 而且 PageView 切走会卸载离屏页（封面旋转就得靠 keep-alive 续命）。
+  /// 自绘切换 = 阈值自己说了算、两版常驻不卸载、还能做轻微视差。
+  late final AnimationController _swap = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 260),
+    value: 0,
+  );
+  double _swapStart = 0; // 手势起点的 _swap.value
+  double _swapAcc = 0; // 本次手势累计横移（24dp 阈值就看它）
 
   @override
   void initState() {
@@ -2254,7 +2302,7 @@ class _NowPlayingPageState extends State<_NowPlayingPage> {
 
   @override
   void dispose() {
-    _pc?.dispose();
+    _swap.dispose();
     super.dispose();
   }
 
@@ -2269,7 +2317,7 @@ class _NowPlayingPageState extends State<_NowPlayingPage> {
     if (!mounted) return;
     setState(() {
       _ver = v;
-      _pc = PageController(initialPage: v);
+      _swap.value = v.toDouble(); // 直接落位，不做入场动画
       _ready = true;
     });
   }
@@ -2279,6 +2327,43 @@ class _NowPlayingPageState extends State<_NowPlayingPage> {
       await SharedPreferencesAsync().setString(_kPlayViewKey, '$_ver');
     } catch (e) {
       // 存不下不致命：下次打开回默认版
+    }
+  }
+
+  // ---- 版本切换手势：阈值 24dp，越过后 1:1 跟手（§需求「阈值 24dp，跟手」）----
+  void _onSwapStart(DragStartDetails d) {
+    _swapStart = _swap.value;
+    _swapAcc = 0;
+  }
+
+  void _onSwapUpdate(DragUpdateDetails d) {
+    _swapAcc += d.delta.dx;
+    // 前 24dp 是「确认手势」，不推动页面；越过之后手指走多少页面走多少。
+    // （不用 num.clamp：它返回 num，赋 double 要强转 —— 两条 if 更直白。）
+    final double beyond = _swapAcc.abs() - 24;
+    if (beyond <= 0) return;
+    final double w = MediaQuery.of(context).size.width;
+    // 左划（acc<0）去 B（value→1）；右划回 A
+    final double dir = _swapAcc < 0 ? 1.0 : -1.0;
+    double v = _swapStart + dir * beyond / w;
+    if (v < 0) v = 0;
+    if (v > 1) v = 1;
+    _swap.value = v;
+  }
+
+  void _onSwapEnd(DragEndDetails d) {
+    final double vx = d.velocity.pixelsPerSecond.dx;
+    // 快甩按方向定页；慢慢拖要过半才换 —— 两种手感都照顾到
+    final int target =
+        vx.abs() > 400 ? (vx < 0 ? 1 : 0) : (_swap.value > 0.5 ? 1 : 0);
+    _swap.animateTo(
+      target.toDouble(),
+      duration: const Duration(milliseconds: 260),
+      curve: Curves.easeOutCubic,
+    );
+    if (target != _ver) {
+      _ver = target;
+      _saveVer();
     }
   }
 
@@ -2300,19 +2385,35 @@ class _NowPlayingPageState extends State<_NowPlayingPage> {
             stream: widget.player.playerStateStream,
             builder: (BuildContext c2, AsyncSnapshot<PlayerState> ps) {
               final bool playing = ps.data?.playing ?? false;
-              if (!_ready || _pc == null) return const SizedBox.shrink();
-              return PageView(
-                controller: _pc,
-                onPageChanged: (int v) {
-                  setState(() {
-                    _ver = v;
-                  });
-                  _saveVer();
-                },
-                children: <Widget>[
-                  _vinylVersion(s, playing, pt),
-                  _cardVersion(s, pt),
-                ],
+              if (!_ready) return const SizedBox.shrink();
+              // 自绘双版本切换（不是 PageView）：24dp 阈值自己控、两版常驻。
+              // 轻微视差 = 入页比出页慢半拍（正弦偏移 18px，t=0/1 两端精确归零，
+              // 静止时不会露出半张页）。出页走 -t*w，入页走 (1-t)*w + 18·sin(πt)。
+              return GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onHorizontalDragStart: _onSwapStart,
+                onHorizontalDragUpdate: _onSwapUpdate,
+                onHorizontalDragEnd: _onSwapEnd,
+                child: AnimatedBuilder(
+                  animation: _swap,
+                  builder: (BuildContext c3, Widget? _) {
+                    final double w = MediaQuery.of(c3).size.width;
+                    final double t = _swap.value;
+                    final double px = 18 * math.sin(math.pi * t);
+                    return Stack(
+                      children: <Widget>[
+                        Transform.translate(
+                          offset: Offset(-t * w, 0),
+                          child: _vinylVersion(s, playing, pt),
+                        ),
+                        Transform.translate(
+                          offset: Offset((1 - t) * w + px, 0),
+                          child: _cardVersion(s, pt),
+                        ),
+                      ],
+                    );
+                  },
+                ),
               );
             },
           );
@@ -2344,17 +2445,27 @@ class _NowPlayingPageState extends State<_NowPlayingPage> {
 
   /// §14.2：盘面 = 真实黑胶照片（掠射光/沟槽/盘边阴影都在照片里）。
   ///
-  /// 照片 658×1407，盘心在照片 (100,25)、盘半径 ≈670（交接口径）；
-  /// 目标：盘心落屏幕 (43,52)、半径 ≈380 ⇒ scale ≈0.57，盘底 y≈432。
-  /// 硬约束「盘底不越过 y=470」（§14.2）——432 < 470 ✓。
+  /// 🔴 N11.5 实测修正：**盘心不在 (100,25)**。照片 658×1407 里，红色纸质标签的
+  /// 圆心与轴孔质心都实测在 **(56,36)**（RANSAC 圆拟合 1301/2995 内点 + 孔洞质心
+  /// 两法互证，误差 ≤4px）。N11.4 照设计稿的假坐标摆片 ⇒ 盘心实际落屏幕 (17.7,60.2)，
+  /// 而封面/中心孔钉在 (43,52)：**横差 25dp、纵差 8dp —— 这就是「唱片和封面不同心」**，
+  /// 也是截图里那圈红边（照片自带的 Ø≈274dp 纸质标签从 Ø236 封面底下露出来）的来历。
+  /// 设计稿 `play_v2_template.html` 同错（CSS 盘心落 (35,15)、封面钉 (43,52)），
+  /// 只是 456 的大封面把标签全盖住，看不出来 —— 错被尺寸掩盖了而已。
+  ///
+  /// 现在：照片按实测盘心 (56,36) 反算左上角，钉到屏幕 (43,52)；封面 Ø456 同心；
+  /// 照片自带轴孔（Ø≈20dp）与画的 Ø22 孔重合，不再出现「双孔」。
+  /// 目标：盘心落屏幕 (43,52)、半径 ≈380 ⇒ scale ≈0.57，盘底 y≈434。
+  /// 硬约束「盘底不越过 y=470」（§14.2）——434 < 470 ✓。
   ///
   /// 定位为什么用 `Transform.scale(alignment: topLeft)` + `Positioned`：
   /// BoxFit 只会铺满/居中/缩放，没法把照片里的指定点钉到屏幕上的指定点；
-  /// 锚在左上角缩放后平移量就是一行减法（照片 (100,25)→(56.7,14.15)→钉到
-  /// (43,52)，平移 (-13.75,+37.85)），注释里能直接验算。
+  /// 锚在左上角缩放后平移量就是一行减法（N11.5 口径：照片盘心 (56,36)
+  /// × 0.57 = (31.92,20.52)，要钉到 (43,52) ⇒ 左上角落 (43−31.92, 52−20.52)
+  /// = (11.08,31.48)），注释里能直接验算。
   ///
   /// 🔴 色差修正（验收圈出）：照片暗部偏暖褐，与 #0A0908 接壤处有一条暖色竖带
-  /// （照片右缘 x≈361、下缘 y≈840）。修法 = 四边**线性渐隐**到纯黑。
+  /// （N11.5 位移后：照片右缘 x≈386、下缘 y≈834）。修法 = 四边**线性渐隐**到纯黑。
   /// 为什么不用交接里给的径向渐变样例：盘心钉在左上 (43,52)，照片的边在右下 ——
   /// 以屏幕中心为心的径向，要么吃不到右缝（缝离中心 180，封面离中心 290），
   /// 要么把封面一起吃掉。边缘渐隐条各管各的边：不碰盘面/封面，缝照样抹干净。
@@ -2362,8 +2473,14 @@ class _NowPlayingPageState extends State<_NowPlayingPage> {
     const double kScale = 0.57;
     const double kPhotoW = 658;
     const double kPhotoH = 1407;
-    const double kLeft = 43 - 100 * kScale;
-    const double kTop = 52 - 25 * kScale;
+    // N11.5：照片里的**真实**盘心（红标签圆心 + 轴孔质心实测），不是 (100,25)
+    const double kDiscX = 56;
+    const double kDiscY = 36;
+    const double kCenterX = 43;
+    const double kCenterY = 52;
+    const double kCoverD = 456; // N11.5：236 → 456（屏宽 116%，回到设计稿口径）
+    const double kLeft = kCenterX - kDiscX * kScale;
+    const double kTop = kCenterY - kDiscY * kScale;
     return Stack(
       fit: StackFit.expand,
       children: <Widget>[
@@ -2392,9 +2509,10 @@ class _NowPlayingPageState extends State<_NowPlayingPage> {
           ),
         ),
         // ---- 四边渐隐条（透明 → #0A0908，终点精确压在照片边缘上）----
-        // 右：照片右缘 x≈361 → 306..393 的条，0.63 处全实（306+0.63*87≈361）
+        // N11.5：照片右移 25dp 后右缘到 x≈386，渐隐条随之右移（否则会把盘面提前抹黑）
+        // 右：331..386 的条，0.89 处全实（331 + 0.89×62 ≈ 386）
         Positioned(
-          left: 306,
+          left: 331,
           right: 0,
           top: 0,
           bottom: 0,
@@ -2404,16 +2522,16 @@ class _NowPlayingPageState extends State<_NowPlayingPage> {
                 begin: Alignment.centerLeft,
                 end: Alignment.centerRight,
                 colors: const <Color>[Color(0x000A0908), Color(0xFF0A0908)],
-                stops: const <double>[0, 0.63],
+                stops: const <double>[0, 0.89],
               ),
             ),
           ),
         ),
-        // 下：照片下缘 y≈840 → 780..851 的条，0.84 处全实（780+0.84*71≈840）
+        // 下：照片下缘随盘心上移到 y≈834 → 762..834 的条，0.80 处全实
         Positioned(
           left: 0,
           right: 0,
-          top: 780,
+          top: 762,
           bottom: 0,
           child: DecoratedBox(
             decoration: BoxDecoration(
@@ -2421,12 +2539,12 @@ class _NowPlayingPageState extends State<_NowPlayingPage> {
                 begin: Alignment.topCenter,
                 end: Alignment.bottomCenter,
                 colors: const <Color>[Color(0x000A0908), Color(0xFF0A0908)],
-                stops: const <double>[0, 0.84],
+                stops: const <double>[0, 0.80],
               ),
             ),
           ),
         ),
-        // 上：照片上缘 y≈38（这块基本被封面盖住，渐隐只是兜底防缝）
+        // 上：照片上缘随盘心上移到 y≈31.5（这块基本被封面盖住，渐隐只是兜底防缝）
         Positioned(
           left: 0,
           right: 0,
@@ -2442,28 +2560,52 @@ class _NowPlayingPageState extends State<_NowPlayingPage> {
                   Color(0xFF0A0908),
                   Color(0x000A0908),
                 ],
-                stops: const <double>[0, 0.41, 1],
+                stops: const <double>[0, 0.34, 1],
               ),
             ),
           ),
         ),
-        // 封面 Ø236，圆心同心 (43,52)（§14.1：占可见盘面 60%）——**随唱片旋转**
+        // 封面 Ø456，圆心同心 (43,52)（N11.5：236→456，且按实测盘心对位后才真同心）
+        //
+        // 🔴 顺序必须是「先裁圆、再转这张圆的」：方块图绕中心转 45° 时，边会缩进
+        //    r/√2 ≈ 161dp，圆边就露出一圈空洞。N11.4 写成「先转方块、再裁圆」，
+        //    是潜伏的露边 bug —— 这里把 ClipOval 放进 _SpinCover 里面。
+        // 层级（自下而上）：旋转的圆封面 → 压暗/光影（**不转**：灯钉在场景里）→ 中心孔。
         Positioned(
-          left: 43 - 118,
-          top: 52 - 118,
-          child: ClipOval(
-            child: SizedBox(
-              width: 236,
-              height: 236,
-              child: _SpinCover(playing: playing, child: _cover(s, 236)),
+          left: kCenterX - kCoverD / 2,
+          top: kCenterY - kCoverD / 2,
+          child: SizedBox(
+            width: kCoverD,
+            height: kCoverD,
+            child: ClipOval(
+              child: Stack(
+                children: <Widget>[
+                  Positioned.fill(
+                    child: _SpinCover(
+                      playing: playing,
+                      // N11.5：压暗/降饱和/提对比 —— 设计稿 .cover img 的 CSS filter 等价物
+                      // （brightness .62 → saturate .80 → contrast 1.06，三条已乘进一个矩阵）
+                      child: ClipOval(
+                        child: ColorFiltered(
+                          colorFilter: const ColorFilter.matrix(kCoverGrade),
+                          child: _cover(s, kCoverD),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned.fill(
+                    child: CustomPaint(painter: const _CoverShadePainter()),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
         // 中心孔 Ø22：#080706 + 1px rgba(237,230,218,0.16) 描边（§14.1）。
         // 孔是「轴」，不跟着封面转 —— 转的是唱片，轴不动。
         Positioned(
-          left: 43 - 11,
-          top: 52 - 11,
+          left: kCenterX - 11,
+          top: kCenterY - 11,
           child: Container(
             width: 22,
             height: 22,
@@ -2988,9 +3130,9 @@ class _SpinCoverState extends State<_SpinCover>
     duration: const Duration(seconds: 7),
   );
 
-  // PageView 切走时会把本页的子树整个卸载（cacheExtent=0）——
-  // 不保活的话切回来封面会从 0° 重新起转，出现一次明显的「跳角」。
-  // 角度是连续状态，必须跟着状态走，不能跟着元素生命周期走。
+  // 双版本切换现在是自绘 Stack（两版常驻、不卸载），keep-alive 暂时用不上 ——
+  // 留着是**保险丝**：万一哪天换回 PageView/ListView 承载，离屏卸载会让
+  // 封面旋转角跳回 0°（角是连续状态，不能跟着元素生命周期走）。
   @override
   bool get wantKeepAlive => true;
 
@@ -3388,7 +3530,14 @@ class _DockBarState extends State<_DockBar>
             top: 33,
             width: 54,
             height: 54,
-            child: ClipOval(child: _dockCover(s)),
+            // N11.5：唱片播放时要转（十一 12-10 第 5 条）。
+            // 与播放页同一套 _SpinCover（7s/圈，playing 驱动，暂停停在当前角位）；
+            // 同样必须「先裁圆、再转」—— 转方块会在圆边露空。
+            // 盘面沟槽是同心圆，转了也看不出来，所以只转封面这一层，省一次全盘重绘。
+            child: _SpinCover(
+              playing: widget.playing,
+              child: ClipOval(child: _dockCover(s)),
+            ),
           ),
           // 中心孔 Ø6：暗底 + 1px 亮环（无标签环，封面直接盖过盘心 —— §12.2）
           Positioned(
@@ -3574,6 +3723,55 @@ class _VinylDiscPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _VinylDiscPainter oldDelegate) => false;
+}
+
+/// N11.5：封面的「灯光层」—— 设计稿 `.coverlight` / `.coverdark` 的等价物。
+///
+/// 为什么单独一层、而不是画进封面图里：**灯在场景里是固定的，不跟着唱片转**。
+/// 跟着转就成了「灯在转」，一眼假。
+/// 左上暖光走 `BlendMode.screen`（提亮不糊色，与 CSS mix-blend-mode:screen 同义），
+/// 右下压暗走正常混合（把封面边缘推回暗场，解决 236 时代那种「亮贴纸贴上去」的观感）。
+class _CoverShadePainter extends CustomPainter {
+  const _CoverShadePainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Rect r = Offset.zero & size;
+    // 左上暖光：中心 (6%,2%)，半径到最远角 = √(0.94²+0.98²) ≈ 1.36 个半宽
+    canvas.drawRect(
+      r,
+      Paint()
+        ..blendMode = BlendMode.screen
+        ..shader = const RadialGradient(
+          center: Alignment(-0.88, -0.96),
+          radius: 1.36,
+          colors: <Color>[
+            Color(0x75FFC894), // rgba(255,200,148,0.46)
+            Color(0x2EFFB078), // rgba(255,176,120,0.18)
+            Color(0x00FFB078),
+          ],
+          stops: <double>[0, 0.26, 0.56],
+        ).createShader(r),
+    );
+    // 右下压暗：中心 (96%,98%)，半径到最远角 ≈ 1.37 个半宽
+    canvas.drawRect(
+      r,
+      Paint()
+        ..shader = const RadialGradient(
+          center: Alignment(0.92, 0.96),
+          radius: 1.37,
+          colors: <Color>[
+            Color(0x8C000000), // rgba(0,0,0,0.55)
+            Color(0x2E000000), // 0.18
+            Color(0x00000000),
+          ],
+          stops: <double>[0, 0.34, 0.64],
+        ).createShader(r),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _CoverShadePainter oldDelegate) => false;
 }
 
 /// 空托盘：§12.2 的 #141210→#1A1714 内凹渐变 + 1px rgba(237,230,218,0.14)。
