@@ -106,7 +106,7 @@ import 'package:on_audio_query/on_audio_query.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // 版本号（和 pubspec 的 version 保持一致，方便截图验收时确认装的是哪一版）
-String kBuild = 'v0.11.5 · N11.5';
+String kBuild = 'v0.11.6 · N11.6';
 
 /// N11.5：播放页封面的压暗矩阵 —— 设计稿 `.cover img` 三条 CSS filter 的合并。
 /// brightness .62 → saturate .80 → contrast 1.06（顺序不可换：对比度必须最后作用）。
@@ -2408,7 +2408,9 @@ class _NowPlayingPageState extends State<_NowPlayingPage>
                         ),
                         Transform.translate(
                           offset: Offset((1 - t) * w + px, 0),
-                          child: _cardVersion(s, pt),
+                          // N11.6：再裁一层。页面级保险丝 —— 后加的模糊/阴影/发光类
+                          // 子件若忘了自裁，也漏不到隔壁页去（N11.5 就是漏了）。
+                          child: ClipRect(child: _cardVersion(s, pt)),
                         ),
                       ],
                     );
@@ -2762,38 +2764,49 @@ class _NowPlayingPageState extends State<_NowPlayingPage>
   /// 卡片版背景：封面放大 → 高斯模糊 → 压一层暗（N10 的做法，零新依赖）。
   /// 遮罩 0.84 是 N10 实测过的：0.76 会把封面糊成一层灰雾，正文对比度站不住。
   /// 没封面时不糊一块纯色（纯属浪费解码），直接给页底色。
+  ///
+  /// 🔴 N11.6 修：**必须 ClipRect**。
+  /// `ImageFiltered` 不裁边，`Transform.scale(1.4)` 又向外扩 20% —— 两者叠加，
+  /// 这一层的实际绘制范围比自己的盒子大出「0.2×屏宽 + 3σ(78dp) ≈ 156dp」。
+  /// 卡片版是叠在黑胶版**右边**、靠平移 (1-t)·w 藏在屏幕外的：t=0 时它的左边正好
+  /// 压在屏幕右缘，于是这 156dp 的模糊溢出就漏到黑胶版脸上 ——
+  /// 表现为右边缘一条彩色雾、把曲名/时间/循环图标糊淡（十一 12-11 报的「右侧很奇怪」）。
+  /// N11.4 那首封面是暗调的，雾不显眼；《秋风》这张是亮黄绿，一换歌就露馅。
+  /// 裁在自己盒子里 = 溢出物理上到不了隔壁页。
   Widget _blurBackdrop(_Song s, PopTheme pt) {
     final String? asset = coverAssetOf(s, widget.coverIndex);
-    return Stack(
-      fit: StackFit.expand,
-      children: <Widget>[
-        ImageFiltered(
-          imageFilter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
-          child: Transform.scale(
-            scale: 1.4,
-            child: asset != null
-                ? Image.asset(
-                    asset,
-                    fit: BoxFit.cover,
-                    errorBuilder:
-                        (BuildContext c, Object e, StackTrace? st) =>
-                            Container(color: pt.ink),
-                  )
-                : QueryArtworkWidget(
-                    id: s.id,
-                    type: ArtworkType.AUDIO,
-                    artworkFit: BoxFit.cover,
-                    artworkWidth: 480,
-                    artworkHeight: 960,
-                    size: 320, // 反正要糊掉，解码尺寸压小 —— 省内存省电
-                    quality: 55,
-                    keepOldArtwork: true,
-                    nullArtworkWidget: Container(color: pt.ink),
-                  ),
+    return ClipRect(
+      child: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          ImageFiltered(
+            imageFilter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+            child: Transform.scale(
+              scale: 1.4,
+              child: asset != null
+                  ? Image.asset(
+                      asset,
+                      fit: BoxFit.cover,
+                      errorBuilder:
+                          (BuildContext c, Object e, StackTrace? st) =>
+                              Container(color: pt.ink),
+                    )
+                  : QueryArtworkWidget(
+                      id: s.id,
+                      type: ArtworkType.AUDIO,
+                      artworkFit: BoxFit.cover,
+                      artworkWidth: 480,
+                      artworkHeight: 960,
+                      size: 320, // 反正要糊掉，解码尺寸压小 —— 省内存省电
+                      quality: 55,
+                      keepOldArtwork: true,
+                      nullArtworkWidget: Container(color: pt.ink),
+                    ),
+            ),
           ),
-        ),
-        Container(color: pt.ink.withOpacity(0.84)),
-      ],
+          Container(color: pt.ink.withOpacity(0.84)),
+        ],
+      ),
     );
   }
 
