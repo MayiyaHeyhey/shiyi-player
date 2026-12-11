@@ -3241,10 +3241,11 @@ class _NowPlayingPageState extends State<_NowPlayingPage>
           onNotification: _onLyricScroll,
           child: ListView.builder(
             controller: _lyricsCtl,
-            // 上下留白 = 首行/末行也能滚到 42% 锚点，否则第一句永远贴在顶边
+            // 上下留白：有时间轴时 = 首/末行也能滚到 42% 锚点；
+            // 无时间轴（诗经兜底）时贴顶起排 —— 一首诗要从头读，不该从中间开始。
             padding: EdgeInsets.only(
-              top: _lyrH * 0.42 - 18,
-              bottom: _lyrH * 0.58,
+              top: timed ? _lyrH * 0.42 - 18 : 26,
+              bottom: timed ? _lyrH * 0.58 : 40,
             ),
             // 整篇都建出来：Scrollable.ensureVisible 只认已经挂载的行
             cacheExtent: 4000,
