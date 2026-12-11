@@ -93,12 +93,14 @@
 // ============================================================================
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show File; // N11.7：读内嵌歌词，只用到 File
 import 'dart:math' as math; // N11.4：唱臂刚体旋转角 / 轻摆 sin / 盘面细纹圈数
+import 'dart:typed_data' show Uint8List; // N11.7：歌词解析吃的是字节
 import 'dart:ui' show FontFeature, ImageFilter; // N10 模糊背景 / N11 数字等宽
 
 import 'package:flutter/services.dart' show rootBundle; // N11.2：读 assets 封面索引
 import 'package:flutter/foundation.dart'
-    show ValueListenable, ValueNotifier; // N11：新版 Flutter 的 material 不再导出它
+    show ValueListenable, ValueNotifier, compute; // N11.7：compute 把读盘丢出主线程
 import 'package:flutter/material.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
@@ -106,7 +108,7 @@ import 'package:on_audio_query/on_audio_query.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 // 版本号（和 pubspec 的 version 保持一致，方便截图验收时确认装的是哪一版）
-String kBuild = 'v0.11.6 · N11.6';
+String kBuild = 'v0.11.7 · N11.7';
 
 /// N11.5：播放页封面的压暗矩阵 —— 设计稿 `.cover img` 三条 CSS filter 的合并。
 /// brightness .62 → saturate .80 → contrast 1.06（顺序不可换：对比度必须最后作用）。
@@ -401,6 +403,269 @@ class _Song {
   //    用它存评分会漂移 —— 评分键永远是上面的 fileName。
   final int id;
 }
+
+// ============================================================================
+//  N11.7：内嵌歌词（纯 Dart 解析，零新依赖）
+//
+//  十一 2026-12-11 定：「歌曲自带有就展示，没有就展示诗经（蒹葭）」。
+//  ⇒ 不联网、不建歌词库，只读音频文件里已经有的歌词。
+//  ⇒ 为什么不用在线接口：本包没有 INTERNET 权限，这是零联网底线。
+//
+//  格式覆盖（曲库实测 = 72 flac + 38 mp3，就这两种）：
+//    FLAC → VORBIS_COMMENT(type 4) 里找 LYRICS / UNSYNCEDLYRICS
+//    MP3  → ID3v2.3/2.4 的 USLT，以及 TXXX:LYRICS
+//  读法：只读文件头 1MB 到 isolate 里解析 —— 大 flac 几十 MB，整读会卡 UI。
+// ============================================================================
+
+/// 一行歌词。`ms < 0` = 这段没有时间轴（整段静态展示，比如诗经兜底）。
+class _Lyric {
+  const _Lyric(this.ms, this.text);
+  final int ms;
+  final String text;
+}
+
+/// 十一 2026-12-11 定的兜底词。为什么不用「暂无歌词」：
+/// 三版横滑里一张空白页看着像故障；一句先秦的诗既填满版面、又不假装在讲这首歌，
+/// 而且它天然没有时间轴 —— 不会被误认成「歌词没对上」。
+const String kLyricFallbackSource = '《诗经 · 秦风》';
+/// 十一 2026-12-11 追加：**一句一行，像歌词**，不要整段堆叠。
+/// 所以按四字句拆行，两章之间用一个空行分节（空行在 _lyricRow 里排成 12dp 的呼吸）。
+const String kLyricFallbackText = '蒹葭苍苍\n白露为霜\n所谓伊人\n在水一方\n'
+    '\n'
+    '溯洄从之\n道阻且长\n溯游从之\n宛在水中央\n'
+    '\n'
+    '蒹葭萋萋\n白露未晞\n所谓伊人\n在水之湄\n'
+    '\n'
+    '溯洄从之\n道阻且跻\n溯游从之\n宛在水中坻\n'
+    '\n'
+    '蒹葭采采\n白露未已\n所谓伊人\n在水之涘\n'
+    '\n'
+    '溯洄从之\n道阻且右\n溯游从之\n宛在水中沚';
+
+/// isolate 里跑：只把前 1MB 拉回来。读不到就 null（权限/文件没了都不算错）。
+Uint8List? _readLyricsHead(String path) {
+  try {
+    final File f = File(path);
+    if (!f.existsSync()) return null;
+    final int n = f.lengthSync();
+    final int cap = n < (1 << 20) ? n : (1 << 20);
+    final raf = f.openSync();
+    try {
+      return raf.readSync(cap);
+    } finally {
+      raf.closeSync();
+    }
+  } catch (_) {
+    return null;
+  }
+}
+
+int _le32(Uint8List b, int p) =>
+    b[p] | (b[p + 1] << 8) | (b[p + 2] << 16) | (b[p + 3] << 24);
+
+/// FLAC：fLaC + 元数据块链，type 4 = VORBIS_COMMENT。
+List<_Lyric>? _parseFlacLyrics(Uint8List b) {
+  if (b.length < 8) return null;
+  if (!(b[0] == 0x66 && b[1] == 0x4C && b[2] == 0x61 && b[3] == 0x43)) return null;
+  int p = 4;
+  while (p + 4 <= b.length) {
+    final int h = b[p];
+    final bool last = (h & 0x80) != 0;
+    final int type = h & 0x7F;
+    final int size = (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3];
+    final int body = p + 4;
+    if (body + size > b.length) return null;
+    if (type == 4) return _parseVorbisComment(b, body, size);
+    if (last) break;
+    p = body + size;
+  }
+  return null;
+}
+
+List<_Lyric>? _parseVorbisComment(Uint8List b, int off, int len) {
+  final int end = off + len;
+  int p = off;
+  if (p + 4 > end) return null;
+  final int vlen = _le32(b, p);
+  p += 4 + vlen; // vendor 字符串跳过
+  if (p + 4 > end) return null;
+  final int cnt = _le32(b, p);
+  p += 4;
+  for (int i = 0; i < cnt && p + 4 <= end; i++) {
+    final int l = _le32(b, p);
+    p += 4;
+    if (l <= 0 || p + l > end) break;
+    final String kv = utf8.decode(b.sublist(p, p + l), allowMalformed: true);
+    p += l;
+    final int eq = kv.indexOf('=');
+    if (eq <= 0) continue;
+    final String k = kv.substring(0, eq).toUpperCase();
+    if (k == 'LYRICS' ||
+        k == 'UNSYNCEDLYRICS' ||
+        k == 'UNSYNCHRONIZEDLYRICS' ||
+        k == 'SYNCEDLYRICS') {
+      final List<_Lyric>? r = _parseLyricText(kv.substring(eq + 1));
+      if (r != null) return r;
+    }
+  }
+  return null;
+}
+
+/// MP3：ID3v2.3 / 2.4。USLT（无同步歌词）与 TXXX(desc=LYRICS) 都收。
+List<_Lyric>? _parseId3Lyrics(Uint8List b) {
+  if (b.length < 10) return null;
+  if (!(b[0] == 0x49 && b[1] == 0x44 && b[2] == 0x33)) return null;
+  final int ver = b[3];
+  final int flag = b[5];
+  if ((flag & 0x80) != 0) return null; // unsynchronisation：罕见，直接放弃而不是解错
+  final int size = ((b[6] & 0x7F) << 21) |
+      ((b[7] & 0x7F) << 14) |
+      ((b[8] & 0x7F) << 7) |
+      (b[9] & 0x7F);
+  int p = 10;
+  final int end = math.min(10 + size, b.length);
+  while (p + 10 <= end) {
+    final String id = String.fromCharCodes(b.sublist(p, p + 4));
+    if (id.codeUnitAt(0) == 0) break; // 填充区
+    final int fsz = ver >= 4
+        ? ((b[p + 4] & 0x7F) << 21) |
+            ((b[p + 5] & 0x7F) << 14) |
+            ((b[p + 6] & 0x7F) << 7) |
+            (b[p + 7] & 0x7F)
+        : ((b[p + 4] << 24) | (b[p + 5] << 16) | (b[p + 6] << 8) | b[p + 7]);
+    final int body = p + 10;
+    if (fsz <= 0 || body + fsz > end) break;
+    if (id == 'USLT') {
+      final String? s = _id3String(b, body, fsz, skip: 4); // enc + lang
+      final List<_Lyric>? r = s == null ? null : _parseLyricText(s);
+      if (r != null) return r;
+    } else if (id == 'TXXX') {
+      final String? s = _id3String(b, body, fsz, skip: 1, descKey: 'LYRIC');
+      final List<_Lyric>? r = s == null ? null : _parseLyricText(s);
+      if (r != null) return r;
+    }
+    p = body + fsz;
+  }
+  return null;
+}
+
+/// ID3 文本帧解码：enc(1B) + [desc\0] + 正文。
+/// `descKey` 非空时校验描述的归一化结果是否**包含**该关键词（TXXX 用）。
+String? _id3String(Uint8List b, int off, int fsz, {int skip = 0, String? descKey}) {
+  if (fsz <= skip) return null;
+  final int enc = b[off];
+  int p = off + skip;
+  final int end = off + fsz;
+  if (enc == 1 || enc == 2) {
+    // UTF-16：可能带 BOM，也可能不带；单词节序靠 BOM 判，没 BOM 按 BE
+    p = _skipTerminated16(b, p, end);
+  } else {
+    p = _skipTerminated8(b, p, end);
+  }
+  if (descKey != null) {
+    // 描述本身要读出来判断是不是歌词帧
+    int q = off + skip;
+    final int descStart = q;
+    q = (enc == 1 || enc == 2)
+        ? _skipTerminated16(b, q, end)
+        : _skipTerminated8(b, q, end);
+    final String desc =
+        _decodeId3Text(b, descStart, q, enc).toUpperCase();
+    if (!desc.contains(descKey)) return null;
+    p = q;
+  }
+  if (p >= end) return null;
+  return _decodeId3Text(b, p, end, enc);
+}
+
+int _skipTerminated8(Uint8List b, int p, int end) {
+  while (p < end && b[p] != 0) {
+    p++;
+  }
+  return p + 1 <= end ? p + 1 : p;
+}
+
+int _skipTerminated16(Uint8List b, int p, int end) {
+  while (p + 1 < end) {
+    if (b[p] == 0 && b[p + 1] == 0) return p + 2 <= end ? p + 2 : p;
+    p += 2;
+  }
+  return p;
+}
+
+String _decodeId3Text(Uint8List b, int from, int to, int enc) {
+  if (to <= from) return '';
+  final Uint8List s = b.sublist(from, to);
+  try {
+    if (enc == 1 || enc == 2) {
+      bool be = enc == 2;
+      int start = 0;
+      if (s.length >= 2 && s[0] == 0xFF && s[1] == 0xFE) {
+        be = false;
+        start = 2;
+      } else if (s.length >= 2 && s[0] == 0xFE && s[1] == 0xFF) {
+        be = true;
+        start = 2;
+      }
+      final List<int> units = <int>[];
+      for (int i = start; i + 1 < s.length; i += 2) {
+        units.add(be ? (s[i] << 8) | s[i + 1] : (s[i + 1] << 8) | s[i]);
+      }
+      return String.fromCharCodes(units).replaceAll('\u0000', '').trim();
+    }
+    if (enc == 3) {
+      return utf8.decode(s, allowMalformed: true).replaceAll('\u0000', '').trim();
+    }
+    return latin1.decode(s).replaceAll('\u0000', '').trim();
+  } catch (_) {
+    return '';
+  }
+}
+
+/// 歌词正文 → 行。带 `[mm:ss.xx]` 标签的按时间轴；不带就整段静态。
+List<_Lyric>? _parseLyricText(String raw) {
+  if (raw.trim().isEmpty) return null;
+  final String text = raw.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  final RegExp tag = RegExp(r'\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]');
+  final List<_Lyric> out = <_Lyric>[];
+  bool timed = false;
+  for (final String line in text.split('\n')) {
+    final Iterable<RegExpMatch> ms = tag.allMatches(line);
+    if (ms.isEmpty) continue;
+    timed = true;
+    final String body = line.replaceAll(tag, '').trim();
+    for (final RegExpMatch m in ms) {
+      final int mm = int.parse(m.group(1)!);
+      final int ss = int.parse(m.group(2)!);
+      final String? fr = m.group(3);
+      int frac = 0;
+      if (fr != null) {
+        final int v = int.parse(fr);
+        frac = fr.length == 1 ? v * 100 : (fr.length == 2 ? v * 10 : v);
+      }
+      out.add(_Lyric((mm * 60 + ss) * 1000 + frac, body));
+    }
+  }
+  if (timed) {
+    out.sort((_Lyric a, _Lyric b) => a.ms - b.ms);
+    final List<_Lyric> kept =
+        out.where((_Lyric e) => e.text.isNotEmpty).toList();
+    return kept.isEmpty ? null : kept;
+  }
+  final List<String> plain = text
+      .split('\n')
+      .map((String e) => e.trim())
+      .where((String e) => e.isNotEmpty)
+      .toList();
+  if (plain.isEmpty) return null;
+  return plain.map((String e) => _Lyric(-1, e)).toList();
+}
+
+/// 兜底：蒹葭（无时间轴）。
+List<_Lyric> _fallbackLyrics() => kLyricFallbackText
+    .split('\n')
+    .map((String e) => _Lyric(-1, e))
+    .toList();
 
 /// 播放模式三档（十一 2026-12-03 追加：「随机 / 顺序 / 单曲循环」）。
 ///
@@ -2274,34 +2539,55 @@ class _NowPlayingPage extends StatefulWidget {
 
 class _NowPlayingPageState extends State<_NowPlayingPage>
     with SingleTickerProviderStateMixin {
-  /// 双版本偏好：0 = 黑胶版（默认）/ 1 = 卡片版。
+  /// 页面偏好：0 = 黑胶版（默认）/ 1 = 歌词版 / 2 = 卡片版。
   /// 键名写死是因为它会进用户手机的持久化层 —— 换名 = 老用户的选择静默丢失。
   static const String _kPlayViewKey = 'playViewVersion';
 
   int _ver = 0;
-  bool _ready = false; // 偏好读完才搭切换层，避免「先 0 再跳 1」的闪跳
+  bool _ready = false; // 偏好读完才搭切换层，避免「先 0 再跳 X」的闪跳
 
-  /// 版本切换进度：0 = 黑胶版（A）/ 1 = 卡片版（B）。
+  /// 页面切换进度：0 = 黑胶 / 1 = 歌词 / 2 = 卡片。
   ///
   /// 为什么不用 PageView：它的激活阈值锁死在手势 slop（≈18dp），需求要 **24dp**；
   /// 而且 PageView 切走会卸载离屏页（封面旋转就得靠 keep-alive 续命）。
-  /// 自绘切换 = 阈值自己说了算、两版常驻不卸载、还能做轻微视差。
+  /// 自绘切换 = 阈值自己说了算、三页常驻不卸载、还能做轻微视差。
+  /// N11.7：两页 → 三页，控制器上界放到 2。
   late final AnimationController _swap = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 260),
     value: 0,
+    upperBound: 2,
   );
   double _swapStart = 0; // 手势起点的 _swap.value
   double _swapAcc = 0; // 本次手势累计横移（24dp 阈值就看它）
+
+  // ---- N11.7 歌词状态 ----
+  /// null = 还在读；空列表不会出现（读不到就落兜底词）。
+  List<_Lyric>? _lyrics;
+  bool _lyricsTimed = false; // 有时间轴才做高亮与跟随
+  String _lyricsKey = ''; // 已加载的歌曲文件路径（换歌重读的判据）
+  int _curLine = -1;
+  final ScrollController _lyricsCtl = ScrollController();
+  final Map<int, GlobalKey> _lineKeys = <int, GlobalKey>{};
+  bool _followPaused = false; // 用户手动滚过 → 暂停自动跟随
+  int _followGen = 0; // 恢复跟随的延时令牌（防旧计时器抢跑）
+  StreamSubscription<Duration>? _posSub;
+  StreamSubscription<int?>? _idxSub;
 
   @override
   void initState() {
     super.initState();
     _loadVer();
+    // N11.7：换歌就重读歌词（currentIndexStream 是广播流，StreamBuilder 也在听，互不影响）
+    _idxSub = widget.player.currentIndexStream.listen(_syncLyrics);
+    _posSub = widget.player.positionStream.listen(_onPosition);
   }
 
   @override
   void dispose() {
+    _idxSub?.cancel();
+    _posSub?.cancel();
+    _lyricsCtl.dispose();
     _swap.dispose();
     super.dispose();
   }
@@ -2311,6 +2597,7 @@ class _NowPlayingPageState extends State<_NowPlayingPage>
     try {
       final String? s = await SharedPreferencesAsync().getString(_kPlayViewKey);
       if (s == '1') v = 1;
+      if (s == '2') v = 2;
     } catch (e) {
       v = 0; // 读不到就默认黑胶版，绝不因此白屏
     }
@@ -2330,7 +2617,7 @@ class _NowPlayingPageState extends State<_NowPlayingPage>
     }
   }
 
-  // ---- 版本切换手势：阈值 24dp，越过后 1:1 跟手（§需求「阈值 24dp，跟手」）----
+  // ---- 页面切换手势：阈值 24dp，越过后 1:1 跟手（§需求「阈值 24dp，跟手」）----
   void _onSwapStart(DragStartDetails d) {
     _swapStart = _swap.value;
     _swapAcc = 0;
@@ -2343,19 +2630,27 @@ class _NowPlayingPageState extends State<_NowPlayingPage>
     final double beyond = _swapAcc.abs() - 24;
     if (beyond <= 0) return;
     final double w = MediaQuery.of(context).size.width;
-    // 左划（acc<0）去 B（value→1）；右划回 A
+    // 左划（acc<0）往后一页（黑胶→歌词→卡片）；右划往回
     final double dir = _swapAcc < 0 ? 1.0 : -1.0;
     double v = _swapStart + dir * beyond / w;
     if (v < 0) v = 0;
-    if (v > 1) v = 1;
+    if (v > 2) v = 2;
     _swap.value = v;
   }
 
   void _onSwapEnd(DragEndDetails d) {
     final double vx = d.velocity.pixelsPerSecond.dx;
-    // 快甩按方向定页；慢慢拖要过半才换 —— 两种手感都照顾到
-    final int target =
-        vx.abs() > 400 ? (vx < 0 ? 1 : 0) : (_swap.value > 0.5 ? 1 : 0);
+    final double v = _swap.value;
+    // 快甩按方向定页（补半页余量，避免「划得很快但仍停在原页」）；
+    // 慢慢拖要过半才换 —— 两种手感都照顾到。
+    int target;
+    if (vx.abs() > 400) {
+      target = vx < 0 ? (v + 0.2).ceil() : (v - 0.2).floor();
+    } else {
+      target = v.round();
+    }
+    if (target < 0) target = 0;
+    if (target > 2) target = 2;
     _swap.animateTo(
       target.toDouble(),
       duration: const Duration(milliseconds: 260),
@@ -2366,6 +2661,74 @@ class _NowPlayingPageState extends State<_NowPlayingPage>
       _saveVer();
     }
   }
+
+  // ========================================================================
+  //  N11.7：歌词读取 / 定位 / 跟随
+  // ========================================================================
+
+  Future<void> _syncLyrics(int? i) async {
+    if (i == null || i < 0 || i >= widget.songs.length) return;
+    final _Song s = widget.songs[i];
+    if (s.data == _lyricsKey) return;
+    _lyricsKey = s.data;
+    setState(() {
+      _lyrics = null;
+      _lyricsTimed = false;
+      _curLine = -1;
+    });
+    List<_Lyric>? got;
+    try {
+      final Uint8List? head = await compute(_readLyricsHead, s.data);
+      if (head != null) {
+        got = _parseFlacLyrics(head) ?? _parseId3Lyrics(head);
+      }
+    } catch (_) {
+      got = null; // 解析失败与「没有歌词」同等对待：走兜底，不弹错
+    }
+    if (!mounted || _lyricsKey != s.data) return; // 期间换歌了，丢弃这次结果
+    final bool timed = got != null && got.isNotEmpty && got.first.ms >= 0;
+    final List<_Lyric> show = (got == null || got.isEmpty) ? _fallbackLyrics() : got;
+    setState(() {
+      _lyrics = show;
+      _lyricsTimed = timed;
+      _curLine = timed ? 0 : -1;
+      _lineKeys.clear();
+      _followPaused = false;
+    });
+    if (timed) _afterFrameScroll(0, jump: true);
+  }
+
+  void _onPosition(Duration d) {
+    final List<_Lyric>? ls = _lyrics;
+    if (ls == null || !_lyricsTimed || ls.isEmpty) return;
+    int idx = 0;
+    for (int i = 0; i < ls.length; i++) {
+      if (ls[i].ms <= d.inMilliseconds) {
+        idx = i;
+      } else {
+        break;
+      }
+    }
+    if (idx == _curLine) return;
+    setState(() => _curLine = idx);
+    if (!_followPaused) _afterFrameScroll(idx);
+  }
+
+  void _afterFrameScroll(int idx, {bool jump = false}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final BuildContext? c = _lineKeys[idx]?.currentContext;
+      if (c == null) return;
+      Scrollable.ensureVisible(
+        c,
+        alignment: 0.42, // 当前行落在视口 42% 处（网易云同款位置）
+        duration: jump ? Duration.zero : const Duration(milliseconds: 380),
+        curve: Curves.easeOutCubic,
+      );
+    });
+  }
+
+  GlobalKey _lineKey(int i) => _lineKeys.putIfAbsent(i, () => GlobalKey());
 
   @override
   Widget build(BuildContext context) {
@@ -2386,9 +2749,10 @@ class _NowPlayingPageState extends State<_NowPlayingPage>
             builder: (BuildContext c2, AsyncSnapshot<PlayerState> ps) {
               final bool playing = ps.data?.playing ?? false;
               if (!_ready) return const SizedBox.shrink();
-              // 自绘双版本切换（不是 PageView）：24dp 阈值自己控、两版常驻。
-              // 轻微视差 = 入页比出页慢半拍（正弦偏移 18px，t=0/1 两端精确归零，
-              // 静止时不会露出半张页）。出页走 -t*w，入页走 (1-t)*w + 18·sin(πt)。
+              // 自绘三页切换（不是 PageView）：24dp 阈值自己控、三页常驻不卸载。
+              // N11.7：黑胶(0) → 歌词(1) → 卡片(2)，位移 = (i - t)·w。
+              // 轻微视差 = 相邻页比主驱动慢半拍（正弦偏移 18px，|i-t|=0/1 两端精确归零，
+              // 静止时不会露出半张页）。
               return GestureDetector(
                 behavior: HitTestBehavior.translucent,
                 onHorizontalDragStart: _onSwapStart,
@@ -2399,19 +2763,11 @@ class _NowPlayingPageState extends State<_NowPlayingPage>
                   builder: (BuildContext c3, Widget? _) {
                     final double w = MediaQuery.of(c3).size.width;
                     final double t = _swap.value;
-                    final double px = 18 * math.sin(math.pi * t);
                     return Stack(
                       children: <Widget>[
-                        Transform.translate(
-                          offset: Offset(-t * w, 0),
-                          child: _vinylVersion(s, playing, pt),
-                        ),
-                        Transform.translate(
-                          offset: Offset((1 - t) * w + px, 0),
-                          // N11.6：再裁一层。页面级保险丝 —— 后加的模糊/阴影/发光类
-                          // 子件若忘了自裁，也漏不到隔壁页去（N11.5 就是漏了）。
-                          child: ClipRect(child: _cardVersion(s, pt)),
-                        ),
+                        _pageAt(0, t, w, s, playing, pt),
+                        _pageAt(1, t, w, s, playing, pt),
+                        _pageAt(2, t, w, s, playing, pt),
                       ],
                     );
                   },
@@ -2421,6 +2777,27 @@ class _NowPlayingPageState extends State<_NowPlayingPage>
           );
         },
       ),
+    );
+  }
+
+  // ========================================================================
+  //  三页共用的位移壳
+  // ========================================================================
+
+  /// 第 i 页在进度 t 时的位置：`(i - t)·w`，相邻页再叠 18px 正弦视差。
+  /// ClipRect 是页面级保险丝（N11.6 的模糊溢出就是没裁漏到隔壁页的）。
+  Widget _pageAt(int i, double t, double w, _Song s, bool playing, PopTheme pt) {
+    final double frac = (t - i).abs();
+    final double px =
+        frac < 1 ? 18 * math.sin(math.pi * frac) * (i > t ? 1 : -1) : 0;
+    final Widget page = switch (i) {
+      0 => _vinylVersion(s, playing, pt),
+      1 => _lyricsVersion(s, pt),
+      _ => _cardVersion(s, pt),
+    };
+    return Transform.translate(
+      offset: Offset((i - t) * w + px, 0),
+      child: ClipRect(child: page),
     );
   }
 
@@ -2807,6 +3184,224 @@ class _NowPlayingPageState extends State<_NowPlayingPage>
           Container(color: pt.ink.withOpacity(0.84)),
         ],
       ),
+    );
+  }
+
+  // ========================================================================
+  //  版本 C：歌词版（N11.7，十一 2026-12-11 定；参考网易云/QQ 的结构）
+  //
+  //  版面口径（393×851）：歌词视口 88..440（352 高、左右 32），
+  //  下半整块沿用黑胶版的 `_starsAndMode/_progress/_times/_controls` ——
+  //  星级以下的位置与另两页**逐像素相同**，只是把 40 号大标题换成一行 13 号身份条。
+  //  为什么去掉大标题：这一版的版面主角是歌词，标题再占 40 号就两个主角。
+  //  为什么不去掉身份条：三页横滑时用户得知道「这是哪首」，网易云也留。
+  //
+  //  字体：**正文一律系统思源黑体**，不用 SourceHanSerif。
+  //  理由：包里那份宋体是 3MB 子集，字集只覆盖 UI 文案 + 曲库名 —— 歌词里的生字
+  //  （比如「蒹葭」「溯洄」）不在子集里，用宋体就是一排豆腐块。规范第 2 节的
+  //  「小字一律系统黑体」这条本来就容得下歌词。
+  // ========================================================================
+
+  static const double _lyrTop = 88;
+  static const double _lyrH = 352;
+
+  Widget _lyricsVersion(_Song s, PopTheme pt) {
+    return Stack(
+      children: <Widget>[
+        // 纯 ink，不糊封面 —— 模糊背景是卡片版的身份；三版都糊就分不清谁是谁
+        Positioned.fill(child: ColoredBox(color: pt.ink)),
+        _clock(pt),
+        Positioned(
+          left: 32,
+          right: 32,
+          top: _lyrTop,
+          height: _lyrH,
+          child: _lyricsViewport(pt),
+        ),
+        Positioned(left: 32, right: 32, bottom: 56, child: _bottomCompact(s, pt)),
+      ],
+    );
+  }
+
+  Widget _lyricsViewport(PopTheme pt) {
+    final List<_Lyric>? ls = _lyrics;
+    if (ls == null) {
+      return Center(
+        child: Text(
+          '载入歌词…',
+          style: TextStyle(fontSize: TS.xs, color: pt.textLow, letterSpacing: 0.6),
+        ),
+      );
+    }
+    final bool timed = _lyricsTimed;
+    final int extra = timed ? 0 : 1; // 兜底词末尾挂一行出处
+    return Stack(
+      children: <Widget>[
+        NotificationListener<ScrollNotification>(
+          onNotification: _onLyricScroll,
+          child: ListView.builder(
+            controller: _lyricsCtl,
+            // 上下留白 = 首行/末行也能滚到 42% 锚点，否则第一句永远贴在顶边
+            padding: EdgeInsets.only(
+              top: _lyrH * 0.42 - 18,
+              bottom: _lyrH * 0.58,
+            ),
+            // 整篇都建出来：Scrollable.ensureVisible 只认已经挂载的行
+            cacheExtent: 4000,
+            itemCount: ls.length + extra,
+            itemBuilder: (BuildContext c, int i) {
+              if (i >= ls.length) {
+                return Padding(
+                  padding: const EdgeInsets.only(top: 18),
+                  child: Text(
+                    kLyricFallbackSource,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: pt.textLow,
+                      letterSpacing: 0.8,
+                    ),
+                  ),
+                );
+              }
+              return _lyricRow(i, ls[i], pt);
+            },
+          ),
+        ),
+        // 上下渐隐：越远越淡，是这一页唯一的「装饰」，作用是把注意力锁在中段
+        Positioned(
+          left: 0,
+          right: 0,
+          top: 0,
+          height: 56,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: <Color>[pt.ink, pt.ink.withOpacity(0)],
+                ),
+              ),
+            ),
+          ),
+        ),
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: 64,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.bottomCenter,
+                  end: Alignment.topCenter,
+                  colors: <Color>[pt.ink, pt.ink.withOpacity(0)],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 一行歌词。**高度随换行自然增长**（不做 itemExtent）—— 长句折行是常态，
+  /// 固定行高会切字；居中靠 ensureVisible 的 alignment 0.42，不靠算偏移。
+  Widget _lyricRow(int i, _Lyric l, PopTheme pt) {
+    // 兜底词用空行分节（十一 12-11：「一句一行，像歌词」）——空行排成 12dp 呼吸
+    if (l.text.isEmpty) {
+      return Container(key: _lineKey(i), height: 12);
+    }
+    final bool timed = _lyricsTimed;
+    final bool cur = timed && i == _curLine;
+    final int d = (i - _curLine).abs();
+    final double op = !timed
+        ? 0.78
+        : cur
+            ? 1.0
+            : (d == 1
+                ? 0.55
+                : d == 2
+                    ? 0.30
+                    : d == 3
+                        ? 0.14
+                        : 0.0);
+    final Widget text = Text(
+      l.text,
+      textAlign: TextAlign.center,
+      style: TextStyle(
+        fontSize: cur ? 21 : 15,
+        fontWeight: cur ? FontWeight.w700 : FontWeight.w400,
+        height: cur ? 1.42 : 1.62,
+        letterSpacing: 0.3,
+        color: (cur ? pt.accent : pt.text).withOpacity(op),
+      ),
+    );
+    return Container(
+      key: _lineKey(i),
+      padding: const EdgeInsets.symmetric(vertical: 9),
+      // 点一句 = 跳到那句（网易云/QQ 都有；没有的话会被当成 bug）
+      child: timed && l.ms >= 0
+          ? GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () =>
+                  widget.player.seek(Duration(milliseconds: l.ms)),
+              child: text,
+            )
+          : text,
+    );
+  }
+
+  bool _onLyricScroll(ScrollNotification n) {
+    if (n is ScrollStartNotification && n.dragDetails != null) {
+      // 手指一碰就交出主导权，滚完 3 秒再还给播放进度
+      _followPaused = true;
+      _followGen++;
+    } else if (n is ScrollEndNotification && _followPaused) {
+      final int gen = ++_followGen;
+      Future<void>.delayed(const Duration(seconds: 3), () {
+        if (!mounted || gen != _followGen) return;
+        _followPaused = false;
+        if (_lyricsTimed && _curLine >= 0) _afterFrameScroll(_curLine);
+      });
+    }
+    return false;
+  }
+
+  /// 歌词版下段：身份条（13 号一行）+ 星级/进度/时间/控件。
+  /// 间距与黑胶版**同一套数字**（70/32/12/28）—— 三页横滑时下半页不能跳。
+  Widget _bottomCompact(_Song s, PopTheme pt) {
+    final String line = s.artist.isEmpty ? s.title : '${s.title} · ${s.artist}';
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Transform.translate(
+          offset: const Offset(-1.5, 0),
+          child: Text(
+            line,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.right,
+            style: TextStyle(
+              fontSize: TS.xs,
+              color: pt.muted,
+              letterSpacing: 0.6,
+              height: 1.2,
+            ),
+          ),
+        ),
+        const SizedBox(height: 70),
+        _starsAndMode(s, pt, starDx: -3),
+        const SizedBox(height: 32),
+        _progress(s, pt),
+        const SizedBox(height: 12),
+        _times(s, pt),
+        const SizedBox(height: 28),
+        _controls(pt),
+      ],
     );
   }
 
